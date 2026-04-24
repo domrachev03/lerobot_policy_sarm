@@ -53,6 +53,92 @@ from lerobot_policy_sarm.sarm_utils import (
 # Per-episode SARM inference
 # ------------------------------------------------------------------
 
+def run_episode_multicam(
+    model,
+    preprocess,
+    image_keys: list[str],
+    state_key: str,
+    task_text: str,
+    ds: LeRobotDataset,
+    a: int,
+    b: int,
+    head_mode: str = "sparse",
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
+    """Multi-cam offline inference: materialize bidirectional window per-cam directly."""
+    cfg = model.config
+    delta = list(cfg.observation_delta_indices)
+    n_obs = cfg.n_obs_steps
+    center_idx = n_obs // 2  # index of current frame in obs window
+
+    ep_len = b - a
+    progresses = np.zeros(ep_len)
+    stage_probs_mat = None
+    frames = []
+
+    for k, i in enumerate(range(a, b)):
+        # Build per-cam stack (T,C,H,W) using delta window, clamped to [a, b-1].
+        per_cam = {}
+        for key in image_keys:
+            imgs = []
+            for d in delta:
+                idx = max(a, min(b - 1, i + d))
+                f_d = ds[idx]
+                imgs.append(f_d[key])
+            per_cam[key] = torch.stack(imgs, dim=0)  # (T,C,H,W)
+
+        state_stack = torch.stack([
+            ds[max(a, min(b - 1, i + d))][state_key] for d in delta
+        ], dim=0)  # (T, state_dim)
+
+        batch = {
+            **per_cam,
+            state_key: state_stack,
+            "task": task_text,
+            "index": 0,
+            "episode_index": 0,
+        }
+        with torch.inference_mode():
+            processed = preprocess(batch)
+            prog, stage_probs = model.calculate_rewards(
+                text_embeddings=processed["text_features"],
+                video_embeddings=processed["video_features"],
+                state_features=processed.get("state_features"),
+                lengths=processed.get("lengths"),
+                frame_index=center_idx,
+                return_all_frames=False,
+                return_stages=True,
+                head_mode=head_mode,
+            )
+        if isinstance(prog, torch.Tensor):
+            prog = float(prog.detach().cpu().reshape(-1)[0].item())
+        else:
+            prog = float(np.asarray(prog).reshape(-1)[0])
+        progresses[k] = max(0.0, min(1.0, prog))
+
+        if isinstance(stage_probs, torch.Tensor):
+            stage_probs = stage_probs.detach().cpu().numpy()
+        stage_probs = np.asarray(stage_probs)
+        if stage_probs.ndim == 3:
+            sp = stage_probs[0, center_idx]
+        elif stage_probs.ndim == 2:
+            sp = stage_probs[center_idx]
+        else:
+            sp = stage_probs
+        if stage_probs_mat is None:
+            stage_probs_mat = np.zeros((ep_len, len(sp)))
+        stage_probs_mat[k] = sp
+
+        # Pull the first cam's current frame for display
+        disp_img = ds[i][image_keys[0]].cpu().numpy()
+        if disp_img.dtype != np.uint8:
+            disp_img = (disp_img.transpose(1, 2, 0) * 255).clip(0, 255).astype(np.uint8)
+        else:
+            disp_img = disp_img.transpose(1, 2, 0)
+        frames.append(disp_img)
+
+    return progresses, stage_probs_mat, frames
+
+
 def run_episode(
     step: SARMRewardProcessorStep,
     ds: LeRobotDataset,
@@ -149,6 +235,7 @@ class EpMetrics:
     stage_argmax_acc: float | None
     peak_within_plateau: bool | None
     gt_breakpoint: float | None
+    stage_not_exceed_rate: float | None  # T5: frac(frames w/ pred_stage ≤ gt_current_stage)
 
 
 def _compute_linear_gt(ep_len: int) -> np.ndarray:
@@ -165,6 +252,48 @@ def _monotonicity(pred: np.ndarray) -> float:
     smoothed = pd.Series(pred).rolling(window=5, min_periods=1, center=True).mean().values
     deltas = np.diff(smoothed)
     return float(np.mean(deltas >= -1e-3))
+
+
+def _stage_not_exceed_rate(
+    stage_probs: np.ndarray,
+    names: list[str] | None,
+    starts: list[int] | None,
+    ends: list[int] | None,
+    stage_name_to_global_idx: dict[str, int],
+    n_stages_gt: int,
+    total_stages_gt: int,
+) -> float | None:
+    """Fraction of frames where pred_stage ≤ GT current-progress stage.
+
+    GT current-progress stage at frame t:
+      - 0 if t before first subtask start, or if ep has no stages (n_stages_gt=0).
+      - i if t ∈ [starts[i], ends[i]].
+      - last completed stage index if t > ends[-1] (partial ep: stays at k-1).
+      - For full-success: ends up at total-1.
+    """
+    ep_len = stage_probs.shape[0]
+    pred = np.argmax(stage_probs, axis=1)
+
+    # 0-stage ep: GT = 0 everywhere. Any pred > 0 is a violation.
+    if n_stages_gt == 0 or not names:
+        return float(np.mean(pred <= 0))
+
+    gt = np.zeros(ep_len, dtype=int)
+    # Sort ranges by start to handle order
+    ranges = sorted(
+        [(stage_name_to_global_idx.get(n, 0), int(s), int(e)) for n, s, e in zip(names, starts, ends)],
+        key=lambda x: x[1],
+    )
+    # Before first start: GT=0 (already)
+    for g_idx, s, e in ranges:
+        e_clip = min(e + 1, ep_len)
+        gt[s:e_clip] = g_idx
+        # Between stages: keep running max so "after end" frames stay on last completed
+        if e_clip < ep_len:
+            gt[e_clip:] = g_idx
+    # Ensure GT is monotonic non-decreasing (belt & braces)
+    gt = np.maximum.accumulate(gt)
+    return float(np.mean(pred <= gt))
 
 
 def _stage_argmax_accuracy(
@@ -229,6 +358,11 @@ def compute_ep_metrics(
         stage_probs, names, starts, ends, stage_name_to_global_idx
     )
 
+    stage_ne = _stage_not_exceed_rate(
+        stage_probs, names, starts, ends, stage_name_to_global_idx,
+        n_stages_gt=n_stages_gt, total_stages_gt=total_stages_gt,
+    )
+
     # plateau check: k-of-N partial ep's peak should be near breakpoints[k].
     # Skip if model has fewer stages than the dataset annotation (e.g. single-stage
     # model on 4-stage-labeled dataset — no per-stage breakdown is meaningful).
@@ -255,6 +389,7 @@ def compute_ep_metrics(
         stage_argmax_acc=stage_acc,
         peak_within_plateau=plateau_ok,
         gt_breakpoint=gt_bp,
+        stage_not_exceed_rate=stage_ne,
     )
 
 
@@ -404,6 +539,10 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
                 np.nanmean([x.stage_argmax_acc if x.stage_argmax_acc is not None
                             else np.nan for x in ms])
             ),
+            "mean_stage_not_exceed": float(
+                np.nanmean([x.stage_not_exceed_rate if x.stage_not_exceed_rate is not None
+                            else np.nan for x in ms])
+            ),
             "plateau_ok_rate": float(
                 np.mean([x.peak_within_plateau for x in ms
                          if x.peak_within_plateau is not None])
@@ -467,6 +606,15 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
             ),
         }
 
+    ne_eps = [m for m in metrics if m.stage_not_exceed_rate is not None]
+    if ne_eps:
+        mean_ne = float(np.mean([m.stage_not_exceed_rate for m in ne_eps]))
+        gates_result["stage_not_exceed_rate"] = {
+            "value": mean_ne,
+            "gate": 0.9,
+            "pass": bool(mean_ne >= 0.9),
+        }
+
     return {
         "per_bucket": bucket_rows,
         "gates": gates_result,
@@ -491,15 +639,16 @@ def write_summary_md(
     for name, g in agg.get("gates", {}).items():
         lines.append(f"| {name} | {g['value']:.3f} | {g['gate']:.3f} | "
                      f"{'✅' if g['pass'] else '❌'} |")
-    lines += ["", "## Per-bucket", "", "| bucket | n | term | max | term≥0.9 | max≥0.9 | max≥0.5 | lin_mad | mean_mid | stage_argmax | plateau_ok |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
+    lines += ["", "## Per-bucket", "", "| bucket | n | term | max | term≥0.9 | max≥0.9 | max≥0.5 | lin_mad | mean_mid | stage_argmax | stage_ne | plateau_ok |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in agg.get("per_bucket", []):
         lines.append(
             f"| {r['bucket']} | {r['n_eps']} | {r['mean_term']:.2f} | "
             f"{r['mean_max']:.2f} | {r['rate_term_ge_0.9']:.2f} | "
             f"{r['rate_max_ge_0.9']:.2f} | {r['rate_max_ge_0.5']:.2f} | "
             f"{r['mean_lin_mad']:.3f} | {r['mean_mid']:.3f} | "
-            f"{r['mean_stage_argmax_acc']:.3f} | {r['plateau_ok_rate']:.2f} |"
+            f"{r['mean_stage_argmax_acc']:.3f} | {r['mean_stage_not_exceed']:.3f} | "
+            f"{r['plateau_ok_rate']:.2f} |"
         )
     out_path.write_text("\n".join(lines))
 
@@ -516,6 +665,8 @@ def main() -> None:
     parser.add_argument("--stats", default=None)
     parser.add_argument("--image-key", default="observation.images.front")
     parser.add_argument("--head-mode", default="sparse", choices=["sparse", "dense"])
+    parser.add_argument("--type", default="sarm",
+                        help="Policy type of the pretrained ckpt: 'sarm' (upstream) or 'sarm_ext' (ext plugin).")
     parser.add_argument("--out", default="outputs/sarm_eval")
     parser.add_argument("--label", default="")
     parser.add_argument("--device", default="cuda")
@@ -525,25 +676,63 @@ def main() -> None:
     args = parser.parse_args()
 
     ds = LeRobotDataset(repo_id=args.dataset)
-    cfg = SARMRewardConfig(
-        type="sarm",
-        pretrained_path=args.pretrained,
-        stats_dataset_repo_id=args.stats,
-        device=args.device,
-        task=args.task,
-        head_mode=args.head_mode,
-        reward_mode="dense",
-    )
-    step = SARMRewardProcessorStep(config=cfg, terminate_on_success=False)
+
+    # Detect multi-cam: load pretrained config to peek image_keys.
+    multi_cam = False
+    ext_model = None
+    ext_preprocess = None
+    ext_image_keys: list[str] = []
+    ext_state_key: str | None = None
+    if args.type == "sarm_ext":
+        import json as _json
+        cfg_path = Path(args.pretrained) / "config.json"
+        if cfg_path.exists():
+            pcfg = _json.loads(cfg_path.read_text())
+            if pcfg.get("image_keys"):
+                multi_cam = True
+
+    if multi_cam:
+        # Direct load: bypass SARMRewardProcessorStep (single-cam ring buffer).
+        from lerobot_policy_sarm.modeling_sarm import SARMRewardModel as _ExtSARM
+        from lerobot_policy_sarm.processor_sarm import make_sarm_ext_pre_post_processors as _mk
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset as _LD
+        ext_model = _ExtSARM.from_pretrained(str(args.pretrained))
+        ext_model.config.device = args.device
+        ext_model.to(args.device).eval()
+        stats_repo = args.stats
+        stats_ds = _LD(stats_repo)
+        ext_preprocess, _ = _mk(
+            config=ext_model.config,
+            dataset_stats=stats_ds.meta.stats,
+            dataset_meta=stats_ds.meta,
+        )
+        for s in getattr(ext_preprocess, "steps", []):
+            if hasattr(s, "eval"):
+                s.eval()
+        ext_image_keys = list(ext_model.config.image_keys or [ext_model.config.image_key])
+        ext_state_key = ext_model.config.state_key
+        step = None  # unused in multi-cam branch
+    else:
+        cfg = SARMRewardConfig(
+            type=args.type,
+            pretrained_path=args.pretrained,
+            stats_dataset_repo_id=args.stats,
+            device=args.device,
+            task=args.task,
+            head_mode=args.head_mode,
+            reward_mode="dense",
+        )
+        step = SARMRewardProcessorStep(config=cfg, terminate_on_success=False)
+    model_cfg = (ext_model.config if multi_cam else step._model.config)
     names_attr = f"{args.head_mode}_subtask_names"
     props_attr = f"{args.head_mode}_temporal_proportions"
     stage_names = list(
-        getattr(step._model.config, names_attr, None) or ["task"]
+        getattr(model_cfg, names_attr, None) or ["task"]
     )
     name_to_idx = {n: i for i, n in enumerate(stage_names)}
 
     # Compute breakpoints from the model's own temporal proportions for selected head.
-    props = getattr(step._model.config, props_attr, None) or [1.0]
+    props = getattr(model_cfg, props_attr, None) or [1.0]
     bp = np.array(temporal_proportions_to_breakpoints(props, len(props)))
     breakpoints = bp
 
@@ -566,7 +755,13 @@ def main() -> None:
     for ep in range(n_eps):
         m = ds.meta.episodes[ep]
         a, b = int(m["dataset_from_index"]), int(m["dataset_to_index"])
-        progs, stage_probs, frames = run_episode(step, ds, a, b, head_mode=args.head_mode)
+        if multi_cam:
+            progs, stage_probs, frames = run_episode_multicam(
+                ext_model, ext_preprocess, ext_image_keys, ext_state_key,
+                task_text=args.task, ds=ds, a=a, b=b, head_mode=args.head_mode,
+            )
+        else:
+            progs, stage_probs, frames = run_episode(step, ds, a, b, head_mode=args.head_mode)
 
         names, starts, ends = annots.get(ep, (None, None, None))
         n_stages_gt = 0 if names is None else len(names)
