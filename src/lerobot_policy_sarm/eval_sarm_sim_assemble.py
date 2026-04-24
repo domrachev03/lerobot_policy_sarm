@@ -75,20 +75,17 @@ def run_episode_multicam(
     stage_probs_mat = None
     frames = []
 
+    # Preload the whole episode for each cam + state (one lookup per frame per cam).
+    cam_tensors: dict[str, torch.Tensor] = {}
+    for key in image_keys:
+        cam_tensors[key] = torch.stack([ds[a + j][key] for j in range(ep_len)], dim=0)  # (L,C,H,W)
+    state_all = torch.stack([ds[a + j][state_key] for j in range(ep_len)], dim=0)  # (L, state_dim)
+
     for k, i in enumerate(range(a, b)):
         # Build per-cam stack (T,C,H,W) using delta window, clamped to [a, b-1].
-        per_cam = {}
-        for key in image_keys:
-            imgs = []
-            for d in delta:
-                idx = max(a, min(b - 1, i + d))
-                f_d = ds[idx]
-                imgs.append(f_d[key])
-            per_cam[key] = torch.stack(imgs, dim=0)  # (T,C,H,W)
-
-        state_stack = torch.stack([
-            ds[max(a, min(b - 1, i + d))][state_key] for d in delta
-        ], dim=0)  # (T, state_dim)
+        window_idx = [max(0, min(ep_len - 1, k + d)) for d in delta]
+        per_cam = {key: cam_tensors[key][window_idx] for key in image_keys}
+        state_stack = state_all[window_idx]  # (T, state_dim)
 
         batch = {
             **per_cam,
@@ -128,8 +125,8 @@ def run_episode_multicam(
             stage_probs_mat = np.zeros((ep_len, len(sp)))
         stage_probs_mat[k] = sp
 
-        # Pull the first cam's current frame for display
-        disp_img = ds[i][image_keys[0]].cpu().numpy()
+        # Display frame from preloaded cache (no extra lookup)
+        disp_img = cam_tensors[image_keys[0]][k].cpu().numpy()
         if disp_img.dtype != np.uint8:
             disp_img = (disp_img.transpose(1, 2, 0) * 255).clip(0, 255).astype(np.uint8)
         else:
@@ -235,7 +232,8 @@ class EpMetrics:
     stage_argmax_acc: float | None
     peak_within_plateau: bool | None
     gt_breakpoint: float | None
-    stage_not_exceed_rate: float | None  # T5: frac(frames w/ pred_stage ≤ gt_current_stage)
+    stage_not_exceed_rate: float | None  # #1 priority: frac pred_stage ≤ gt_current_stage
+    stage_not_below_rate: float | None   # #3 priority (softer): frac pred_stage ≥ gt_current_stage
 
 
 def _compute_linear_gt(ep_len: int) -> np.ndarray:
@@ -252,6 +250,38 @@ def _monotonicity(pred: np.ndarray) -> float:
     smoothed = pd.Series(pred).rolling(window=5, min_periods=1, center=True).mean().values
     deltas = np.diff(smoothed)
     return float(np.mean(deltas >= -1e-3))
+
+
+def _compute_gt_stage_per_frame(
+    ep_len: int,
+    names: list[str] | None,
+    starts: list[int] | None,
+    ends: list[int] | None,
+    stage_name_to_global_idx: dict[str, int],
+    n_stages_gt: int,
+) -> np.ndarray | None:
+    """Return GT stage index per frame (length ep_len) or None if no GT available.
+
+    Rules:
+      - 0-stage ep (n_stages_gt=0): GT = 0 everywhere.
+      - before first start: GT = 0.
+      - in [starts[i], ends[i]]: GT = global_idx(names[i]).
+      - after last end: GT = last completed stage global idx.
+      - monotonic non-decreasing over time.
+    """
+    if n_stages_gt == 0 or not names:
+        return np.zeros(ep_len, dtype=int)
+    gt = np.zeros(ep_len, dtype=int)
+    ranges = sorted(
+        [(stage_name_to_global_idx.get(n, 0), int(s), int(e)) for n, s, e in zip(names, starts, ends)],
+        key=lambda x: x[1],
+    )
+    for g_idx, s, e in ranges:
+        e_clip = min(e + 1, ep_len)
+        gt[s:e_clip] = g_idx
+        if e_clip < ep_len:
+            gt[e_clip:] = g_idx
+    return np.maximum.accumulate(gt)
 
 
 def _stage_not_exceed_rate(
@@ -273,27 +303,26 @@ def _stage_not_exceed_rate(
     """
     ep_len = stage_probs.shape[0]
     pred = np.argmax(stage_probs, axis=1)
-
-    # 0-stage ep: GT = 0 everywhere. Any pred > 0 is a violation.
-    if n_stages_gt == 0 or not names:
-        return float(np.mean(pred <= 0))
-
-    gt = np.zeros(ep_len, dtype=int)
-    # Sort ranges by start to handle order
-    ranges = sorted(
-        [(stage_name_to_global_idx.get(n, 0), int(s), int(e)) for n, s, e in zip(names, starts, ends)],
-        key=lambda x: x[1],
-    )
-    # Before first start: GT=0 (already)
-    for g_idx, s, e in ranges:
-        e_clip = min(e + 1, ep_len)
-        gt[s:e_clip] = g_idx
-        # Between stages: keep running max so "after end" frames stay on last completed
-        if e_clip < ep_len:
-            gt[e_clip:] = g_idx
-    # Ensure GT is monotonic non-decreasing (belt & braces)
-    gt = np.maximum.accumulate(gt)
+    gt = _compute_gt_stage_per_frame(ep_len, names, starts, ends, stage_name_to_global_idx, n_stages_gt)
     return float(np.mean(pred <= gt))
+
+
+def _stage_not_below_rate(
+    stage_probs: np.ndarray,
+    names: list[str] | None,
+    starts: list[int] | None,
+    ends: list[int] | None,
+    stage_name_to_global_idx: dict[str, int],
+    n_stages_gt: int,
+) -> float | None:
+    """#3 (softer): fraction of frames where pred_stage ≥ gt_current_stage.
+
+    Opposite direction of stage_not_exceed — tolerable to miss but desirable.
+    """
+    ep_len = stage_probs.shape[0]
+    pred = np.argmax(stage_probs, axis=1)
+    gt = _compute_gt_stage_per_frame(ep_len, names, starts, ends, stage_name_to_global_idx, n_stages_gt)
+    return float(np.mean(pred >= gt))
 
 
 def _stage_argmax_accuracy(
@@ -362,6 +391,10 @@ def compute_ep_metrics(
         stage_probs, names, starts, ends, stage_name_to_global_idx,
         n_stages_gt=n_stages_gt, total_stages_gt=total_stages_gt,
     )
+    stage_nb = _stage_not_below_rate(
+        stage_probs, names, starts, ends, stage_name_to_global_idx,
+        n_stages_gt=n_stages_gt,
+    )
 
     # plateau check: k-of-N partial ep's peak should be near breakpoints[k].
     # Skip if model has fewer stages than the dataset annotation (e.g. single-stage
@@ -390,6 +423,7 @@ def compute_ep_metrics(
         peak_within_plateau=plateau_ok,
         gt_breakpoint=gt_bp,
         stage_not_exceed_rate=stage_ne,
+        stage_not_below_rate=stage_nb,
     )
 
 
@@ -543,6 +577,10 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
                 np.nanmean([x.stage_not_exceed_rate if x.stage_not_exceed_rate is not None
                             else np.nan for x in ms])
             ),
+            "mean_stage_not_below": float(
+                np.nanmean([x.stage_not_below_rate if x.stage_not_below_rate is not None
+                            else np.nan for x in ms])
+            ),
             "plateau_ok_rate": float(
                 np.mean([x.peak_within_plateau for x in ms
                          if x.peak_within_plateau is not None])
@@ -615,6 +653,15 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
             "pass": bool(mean_ne >= 0.9),
         }
 
+    nb_eps = [m for m in metrics if m.stage_not_below_rate is not None]
+    if nb_eps:
+        mean_nb = float(np.mean([m.stage_not_below_rate for m in nb_eps]))
+        gates_result["stage_not_below_rate"] = {
+            "value": mean_nb,
+            "gate": 0.7,  # softer; rank #3 per user priority
+            "pass": bool(mean_nb >= 0.7),
+        }
+
     return {
         "per_bucket": bucket_rows,
         "gates": gates_result,
@@ -639,8 +686,8 @@ def write_summary_md(
     for name, g in agg.get("gates", {}).items():
         lines.append(f"| {name} | {g['value']:.3f} | {g['gate']:.3f} | "
                      f"{'✅' if g['pass'] else '❌'} |")
-    lines += ["", "## Per-bucket", "", "| bucket | n | term | max | term≥0.9 | max≥0.9 | max≥0.5 | lin_mad | mean_mid | stage_argmax | stage_ne | plateau_ok |",
-              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    lines += ["", "## Per-bucket", "", "| bucket | n | term | max | term≥0.9 | max≥0.9 | max≥0.5 | lin_mad | mean_mid | stage_argmax | stage_ne↑#1 | stage_nb↑#3 | plateau_ok |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in agg.get("per_bucket", []):
         lines.append(
             f"| {r['bucket']} | {r['n_eps']} | {r['mean_term']:.2f} | "
@@ -648,6 +695,7 @@ def write_summary_md(
             f"{r['rate_max_ge_0.9']:.2f} | {r['rate_max_ge_0.5']:.2f} | "
             f"{r['mean_lin_mad']:.3f} | {r['mean_mid']:.3f} | "
             f"{r['mean_stage_argmax_acc']:.3f} | {r['mean_stage_not_exceed']:.3f} | "
+            f"{r['mean_stage_not_below']:.3f} | "
             f"{r['plateau_ok_rate']:.2f} |"
         )
     out_path.write_text("\n".join(lines))
