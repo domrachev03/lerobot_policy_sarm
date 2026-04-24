@@ -1,0 +1,14 @@
+[project]
+name = "lerobot_policy_sarm"
+version = "0.1.0"
+description = "Stage-Aware Reward Model (SARM) plugin for LeRobot (ext)."
+requires-python = ">= 3.12"
+dependencies = [
+    "faker",
+    "matplotlib",
+    "opencv-python",
+]
+
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
