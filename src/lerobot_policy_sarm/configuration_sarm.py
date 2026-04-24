@@ -87,7 +87,8 @@ class SARMConfig(PreTrainedConfig):
 
     pretrained_model_path: str | None = None
     device: str | None = None
-    image_key: str = OBS_IMAGES + ".top"  # Key for image used from the dataset
+    image_key: str = OBS_IMAGES + ".top"  # Single-cam back-compat key
+    image_keys: list[str] | None = None  # Multi-cam list; if set, overrides image_key
     state_key: str = OBS_STATE
 
     # Populated by the processor (video_features, state_features, text_features)
@@ -135,8 +136,8 @@ class SARMConfig(PreTrainedConfig):
         self.input_features = {}
         self.output_features = {}
 
-        if self.image_key:
-            self.input_features[self.image_key] = PolicyFeature(shape=(480, 640, 3), type=FeatureType.VISUAL)
+        for k in self.effective_image_keys:
+            self.input_features[k] = PolicyFeature(shape=(480, 640, 3), type=FeatureType.VISUAL)
 
         self.input_features[self.state_key] = PolicyFeature(
             shape=(self.max_state_dim,),
@@ -199,6 +200,15 @@ class SARMConfig(PreTrainedConfig):
 
     def validate_features(self) -> None:
         pass
+
+    @property
+    def effective_image_keys(self) -> list[str]:
+        """Resolved image keys. Uses `image_keys` if set, else [image_key]."""
+        return list(self.image_keys) if self.image_keys else [self.image_key]
+
+    @property
+    def num_cameras(self) -> int:
+        return len(self.effective_image_keys)
 
     @property
     def uses_dual_heads(self) -> bool:

@@ -390,7 +390,7 @@ class SARMRewardModel(PreTrainedPolicy):
             n_layers=config.num_layers,
             n_heads=config.num_heads,
             dropout=config.dropout,
-            num_cameras=1,  # Single camera for now
+            num_cameras=config.num_cameras,
             num_classes_sparse=config.num_sparse_stages,
             num_classes_dense=config.num_dense_stages or config.num_sparse_stages,
         )
@@ -403,7 +403,7 @@ class SARMRewardModel(PreTrainedPolicy):
             n_layers=config.num_layers,
             n_heads=config.num_heads,
             dropout=config.dropout,
-            num_cameras=1,
+            num_cameras=config.num_cameras,
         )
 
         self.stage_model.to(self.device)
@@ -521,8 +521,11 @@ class SARMRewardModel(PreTrainedPolicy):
         else:
             single_sample = False
 
+        # video_embeddings may be (B, T, D) legacy 1-cam or (B, N, T, D) multi-cam.
+        if video_embeddings.dim() == 3:
+            video_embeddings = video_embeddings.unsqueeze(1)  # (B, 1, T, D)
         batch_size = video_embeddings.shape[0]
-        seq_len = video_embeddings.shape[1]
+        seq_len = video_embeddings.shape[2]
 
         scheme = head_mode
 
@@ -532,9 +535,7 @@ class SARMRewardModel(PreTrainedPolicy):
         elif isinstance(lengths, np.ndarray):
             lengths = torch.tensor(lengths, dtype=torch.int32)
 
-        # Reshape video to (B, N, T, D) for multi-camera format
-        # Currently single camera: (B, T, D) -> (B, 1, T, D)
-        img_seq = video_embeddings.unsqueeze(1).to(self.device)
+        img_seq = video_embeddings.to(self.device)  # (B, N, T, D)
         lang_emb = text_embeddings.to(self.device)
         state = (
             state_features.to(self.device)
@@ -731,8 +732,11 @@ class SARMRewardModel(PreTrainedPolicy):
         if state_features is not None:
             state_features = state_features.to(self.device)
 
+        # video_features may be (B, T, D) legacy 1-cam or (B, N, T, D) multi-cam.
+        if video_features.dim() == 3:
+            video_features = video_features.unsqueeze(1)
         batch_size = video_features.shape[0]
-        seq_len = video_features.shape[1]
+        seq_len = video_features.shape[2]
 
         # Get lengths (default to full sequence)
         lengths = observation.get("lengths")
@@ -741,8 +745,7 @@ class SARMRewardModel(PreTrainedPolicy):
         else:
             lengths = lengths.to(self.device)
 
-        # Reshape video to (B, N, T, D) - single camera
-        img_emb = video_features.unsqueeze(1)
+        img_emb = video_features  # (B, N, T, D)
 
         # Pad state to max_state_dim
         if state_features is None:

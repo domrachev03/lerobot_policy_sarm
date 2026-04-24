@@ -65,7 +65,12 @@ class SARMEncodingProcessorStep(ProcessorStep):
     ):
         super().__init__()
         self.config = config
-        self.image_key = image_key or config.image_key
+        # Multi-cam: prefer config.image_keys list; else fall back to single image_key.
+        if config.image_keys:
+            self.image_keys = list(config.image_keys)
+        else:
+            self.image_keys = [image_key or config.image_key]
+        self.image_key = self.image_keys[0]  # legacy
         self.dataset_meta = dataset_meta
         self.dataset_stats = dataset_stats
         self.annotation_mode = config.annotation_mode
@@ -191,17 +196,22 @@ class SARMEncodingProcessorStep(ProcessorStep):
         frame_indices = np.atleast_1d(np.asarray(from_tensor_to_numpy(frame_index)))
         episode_indices = self._get_episode_indices(frame_indices, episode_index)
 
-        image = observation.get(self.image_key)
-        if isinstance(image, torch.Tensor):
-            image = image.cpu().numpy()
+        # Multi-cam: collect images for each image key.
+        images_per_cam: list[np.ndarray] = []
+        for k in self.image_keys:
+            img = observation.get(k)
+            if img is None:
+                raise ValueError(f"observation missing image key {k!r}")
+            if isinstance(img, torch.Tensor):
+                img = img.cpu().numpy()
+            if img.ndim == 4:
+                img = img[np.newaxis, ...]  # (T,C,H,W) -> (1,T,C,H,W)
+            elif img.ndim == 3:
+                img = img[np.newaxis, np.newaxis, ...]  # (C,H,W) -> (1,1,C,H,W)
+            images_per_cam.append(img)
 
-        # If 4D (T, C, H, W) from delta_timestamps, add batch dim
-        # If 3D (C, H, W) single frame, add batch and time dims
-        if image.ndim == 4:
-            image = image[np.newaxis, ...]  # (T, C, H, W) -> (1, T, C, H, W)
-        elif image.ndim == 3:
-            image = image[np.newaxis, np.newaxis, ...]  # (C, H, W) -> (1, 1, C, H, W)
-
+        # shapes must match on (B,T,C,H,W)
+        image = images_per_cam[0]
         batch_size = image.shape[0]
         total_frames = image.shape[1]  # Should be 13: 9 obs + 4 rewind placeholders
         n_obs_steps = self.config.n_obs_steps
@@ -227,15 +237,16 @@ class SARMEncodingProcessorStep(ProcessorStep):
         # Compute valid lengths: n_obs_frames + rewind_steps
         lengths = n_obs_frames + rewind_steps  # (B,)
 
-        # Apply rewind masking to images
-        # For frames beyond valid length, we mask with zeros (or copy last valid frame)
-        for b_idx in range(batch_size):
-            valid_len = lengths[b_idx].item()
-            if valid_len < total_frames:
-                image[b_idx, valid_len:] = 0  # Zero out frames beyond valid length
+        # Apply rewind masking per camera (zero frames beyond valid length)
+        for cam in images_per_cam:
+            for b_idx in range(batch_size):
+                valid_len = lengths[b_idx].item()
+                if valid_len < total_frames:
+                    cam[b_idx, valid_len:] = 0
 
-        # Encode images with CLIP
-        video_features = self._encode_images_batch(image)
+        # Encode each cam's images with CLIP then stack: (B, N_cam, T, 512)
+        per_cam_feats = [self._encode_images_batch(cam) for cam in images_per_cam]
+        video_features = torch.stack(per_cam_feats, dim=1)  # (B, N, T, D)
         observation["video_features"] = video_features
 
         state_key = self.config.state_key
@@ -473,7 +484,8 @@ class SARMEncodingProcessorStep(ProcessorStep):
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         """Add encoded features to the observation features."""
         features[PipelineFeatureType.OBSERVATION]["video_features"] = PolicyFeature(
-            type=FeatureType.VISUAL, shape=(self.config.num_frames, self.config.image_dim)
+            type=FeatureType.VISUAL,
+            shape=(self.config.num_cameras, self.config.num_frames, self.config.image_dim),
         )
         features[PipelineFeatureType.OBSERVATION]["text_features"] = PolicyFeature(
             type=FeatureType.LANGUAGE, shape=(self.config.text_dim,)
