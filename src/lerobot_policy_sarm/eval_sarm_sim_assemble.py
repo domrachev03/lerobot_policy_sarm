@@ -18,10 +18,11 @@ Usage (examples):
         --out outputs/sarm_eval/iterB_val \
         --label iterB_val
 
-Gates (panda + ours):
-    SuccTerm≥0.9: ≥95% on full-success eps
-    FailTerm≥0.9: 0% on failure (partial / 0-of-4) eps
-    FailMax≥0.5:  0% on 0-of-4 eps (strict)
+Gates (panda + ours; SuccTerm/FailTerm threshold configurable via --success-threshold,
+default 0.95 per protocol):
+    SuccTerm≥thr: ≥95% on full-success eps
+    FailTerm≥thr: 0% on failure (partial / 0-of-K) eps
+    FailMax≥0.5:  0% on 0-of-K eps (strict)
     lin_mad ≤0.25 on full-success eps
     mean_mid ≥0.25 on full-success eps
     plateau k/4 ep: peak ∈ [bp[k]-0.10, bp[k]+0.10]
@@ -136,6 +137,91 @@ def run_episode_multicam(
     return progresses, stage_probs_mat, frames
 
 
+def run_episode_multicam_async(
+    step: SARMRewardProcessorStep,
+    ds: LeRobotDataset,
+    a: int,
+    b: int,
+    image_keys: list[str],
+    state_key: str,
+    head_mode: str = "sparse",
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
+    """Multi-cam ring-buffer eval (mirrors HIL-SERL inference: replicate current
+    frame for future deltas, no future leak). Uses SARMRewardProcessorStep
+    buffers + windowing logic, runs the SARM forward synchronously per frame
+    so we can capture stage_probs."""
+    step.reset()
+    model = step._model
+    preprocess = step._preprocess
+    center_idx = step._center_idx
+
+    ep_len = b - a
+    progresses = np.zeros(ep_len)
+    stage_probs_mat = None
+    frames = []
+
+    for k, i in enumerate(range(a, b)):
+        f = ds[i]
+        obs = {kk: f[kk] for kk in image_keys + [state_key]}
+        step._push_obs_to_buffer(obs)
+        img_snap, state_snap = step._snapshot_buffers()
+        image_out, state_stack = step._build_window_from_snapshot(img_snap, state_snap)
+        batch: dict = {
+            "task": step.config.task,
+            "index": 0,
+            "episode_index": 0,
+        }
+        if isinstance(image_out, dict):
+            batch.update(image_out)
+        else:
+            batch[image_keys[0]] = image_out
+        if state_stack is not None:
+            batch[state_key] = state_stack
+
+        with torch.inference_mode():
+            processed = preprocess(batch)
+            prog, stage_probs = model.calculate_rewards(
+                text_embeddings=processed["text_features"],
+                video_embeddings=processed["video_features"],
+                state_features=processed.get("state_features"),
+                lengths=processed.get("lengths"),
+                frame_index=center_idx,
+                return_all_frames=False,
+                return_stages=True,
+                head_mode=head_mode,
+            )
+        if isinstance(prog, torch.Tensor):
+            prog = float(prog.detach().cpu().reshape(-1)[0].item())
+        else:
+            prog = float(np.asarray(prog).reshape(-1)[0])
+        progresses[k] = max(0.0, min(1.0, prog))
+
+        if isinstance(stage_probs, torch.Tensor):
+            stage_probs = stage_probs.detach().cpu().numpy()
+        stage_probs = np.asarray(stage_probs)
+        if stage_probs.ndim == 3:
+            sp = stage_probs[0, center_idx]
+        elif stage_probs.ndim == 2:
+            sp = stage_probs[center_idx]
+        else:
+            sp = stage_probs
+        if stage_probs_mat is None:
+            stage_probs_mat = np.zeros((ep_len, len(sp)))
+        stage_probs_mat[k] = sp
+
+        # Display frame: first cam, current frame
+        disp_img = f[image_keys[0]]
+        if isinstance(disp_img, torch.Tensor):
+            disp_img = disp_img.cpu().numpy()
+        if disp_img.shape[0] in (1, 3):
+            disp_img = disp_img.transpose(1, 2, 0)
+        if disp_img.dtype != np.uint8:
+            disp_img = (disp_img * 255).clip(0, 255).astype(np.uint8)
+        frames.append(disp_img)
+
+    return progresses, stage_probs_mat, frames
+
+
 def run_episode(
     step: SARMRewardProcessorStep,
     ds: LeRobotDataset,
@@ -234,6 +320,7 @@ class EpMetrics:
     gt_breakpoint: float | None
     stage_not_exceed_rate: float | None  # #1 priority: frac pred_stage ≤ gt_current_stage
     stage_not_below_rate: float | None   # #3 priority (softer): frac pred_stage ≥ gt_current_stage
+    last_stage_max_prog: float | None    # max progress within GT span of last sparse stage (full-success eps only)
 
 
 def _compute_linear_gt(ep_len: int) -> np.ndarray:
@@ -408,6 +495,18 @@ def compute_ep_metrics(
         gt_bp = float(breakpoints[n_stages_gt])
         plateau_ok = bool(gt_bp - 0.10 <= max_prog <= gt_bp + 0.10)
 
+    # last_stage_max_prog: max progress within GT span of last sparse stage.
+    # Only meaningful for full-success eps (which have a final stage span).
+    last_stage_max_prog: float | None
+    if is_full and starts and ends and len(starts) >= 1:
+        ls_start = max(0, int(starts[-1]))
+        ls_end = min(ep_len - 1, int(ends[-1]))
+        if ls_end < ls_start:
+            ls_end = ep_len - 1
+        last_stage_max_prog = float(progs[ls_start : ls_end + 1].max())
+    else:
+        last_stage_max_prog = None
+
     return EpMetrics(
         ep=ep,
         ep_len=ep_len,
@@ -424,6 +523,7 @@ def compute_ep_metrics(
         gt_breakpoint=gt_bp,
         stage_not_exceed_rate=stage_ne,
         stage_not_below_rate=stage_nb,
+        last_stage_max_prog=last_stage_max_prog,
     )
 
 
@@ -458,7 +558,7 @@ def plot_episode(
     if breakpoints is not None:
         for i, bp in enumerate(breakpoints[1:-1], start=1):
             ax_p.axhline(bp, color="gray", linestyle=":", alpha=0.4, lw=0.8)
-    ax_p.axhline(0.9, color="red", linestyle=":", alpha=0.5, lw=1)
+    ax_p.axhline(0.95, color="red", linestyle=":", alpha=0.5, lw=1)
     ax_p.set_ylim(-0.05, 1.08)
     ax_p.set_xlim(0, max(ep_len - 1, 1))
     ax_p.set_ylabel("Progress")
@@ -539,7 +639,7 @@ def _load_annotations(ds_root: Path) -> dict[int, tuple]:
 
 @dataclass
 class Gates:
-    succ_terminal_min_rate: float = 0.95  # fraction of full eps with term≥0.9
+    succ_terminal_min_rate: float = 0.95  # fraction of full eps with term≥success_threshold
     fail_terminal_max_rate: float = 0.0
     fail_max_at_0of4_max_rate: float = 0.0
     lin_mad_max: float = 0.25
@@ -547,6 +647,12 @@ class Gates:
     plateau_tolerance: float = 0.10
     stage_argmax_min: float = 0.80
     monotonicity_min: float = 0.85
+    success_threshold: float = 0.95  # progress value above which a frame counts as success
+    # Last-stage-max-prog gate: max progress within GT span of the final sparse stage
+    # must reach at least last_stage_max_prog_min for at least last_stage_max_prog_rate_min
+    # of full-success episodes. Captures: "during the last stage, the policy hit ~goal".
+    last_stage_max_prog_min: float = 0.9
+    last_stage_max_prog_rate_min: float = 1.0
 
 
 def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
@@ -563,8 +669,8 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
             "n_eps": len(ms),
             "mean_term": float(np.mean(terms)),
             "mean_max": float(np.mean(maxes)),
-            "rate_term_ge_0.9": float(np.mean(terms >= 0.9)),
-            "rate_max_ge_0.9": float(np.mean(maxes >= 0.9)),
+            "rate_term_ge_thr": float(np.mean(terms >= gates.success_threshold)),
+            "rate_max_ge_thr": float(np.mean(maxes >= gates.success_threshold)),
             "rate_max_ge_0.5": float(np.mean(maxes >= 0.5)),
             "mean_lin_mad": float(np.nanmean([x.lin_mad for x in ms])),
             "mean_mid": float(np.mean([x.mean_mid for x in ms])),
@@ -596,9 +702,9 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
         mean_mids = np.array([x.mean_mid for x in full_metrics])
         monos = np.array([x.monotonicity for x in full_metrics])
         gates_result["succ_term_rate"] = {
-            "value": float(np.mean(terms >= 0.9)),
+            "value": float(np.mean(terms >= gates.success_threshold)),
             "gate": gates.succ_terminal_min_rate,
-            "pass": bool(np.mean(terms >= 0.9) >= gates.succ_terminal_min_rate),
+            "pass": bool(np.mean(terms >= gates.success_threshold) >= gates.succ_terminal_min_rate),
         }
         gates_result["lin_mad"] = {
             "value": float(np.nanmean(lin_mads)),
@@ -615,14 +721,27 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
             "gate": gates.monotonicity_min,
             "pass": bool(np.mean(monos) >= gates.monotonicity_min),
         }
+        ls_maxes = np.array(
+            [x.last_stage_max_prog for x in full_metrics if x.last_stage_max_prog is not None]
+        )
+        if ls_maxes.size > 0:
+            ls_thr = gates.last_stage_max_prog_min
+            gates_result["last_stage_max_prog_rate"] = {
+                "value": float(np.mean(ls_maxes >= ls_thr)),
+                "gate": gates.last_stage_max_prog_rate_min,
+                "pass": bool(
+                    np.mean(ls_maxes >= ls_thr)
+                    >= gates.last_stage_max_prog_rate_min
+                ),
+            }
 
     fail_metrics = [m for m in metrics if m.bucket != "full"]
     if fail_metrics:
         terms = np.array([x.terminal for x in fail_metrics])
         gates_result["fail_term_rate"] = {
-            "value": float(np.mean(terms >= 0.9)),
+            "value": float(np.mean(terms >= gates.success_threshold)),
             "gate": gates.fail_terminal_max_rate,
-            "pass": bool(np.mean(terms >= 0.9) <= gates.fail_terminal_max_rate),
+            "pass": bool(np.mean(terms >= gates.success_threshold) <= gates.fail_terminal_max_rate),
         }
 
     zero_of_k = [m for m in metrics if m.n_stages_gt == 0]
@@ -686,13 +805,13 @@ def write_summary_md(
     for name, g in agg.get("gates", {}).items():
         lines.append(f"| {name} | {g['value']:.3f} | {g['gate']:.3f} | "
                      f"{'✅' if g['pass'] else '❌'} |")
-    lines += ["", "## Per-bucket", "", "| bucket | n | term | max | term≥0.9 | max≥0.9 | max≥0.5 | lin_mad | mean_mid | stage_argmax | stage_ne↑#1 | stage_nb↑#3 | plateau_ok |",
+    lines += ["", "## Per-bucket", "", "| bucket | n | term | max | term≥thr | max≥thr | max≥0.5 | lin_mad | mean_mid | stage_argmax | stage_ne↑#1 | stage_nb↑#3 | plateau_ok |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in agg.get("per_bucket", []):
         lines.append(
             f"| {r['bucket']} | {r['n_eps']} | {r['mean_term']:.2f} | "
-            f"{r['mean_max']:.2f} | {r['rate_term_ge_0.9']:.2f} | "
-            f"{r['rate_max_ge_0.9']:.2f} | {r['rate_max_ge_0.5']:.2f} | "
+            f"{r['mean_max']:.2f} | {r['rate_term_ge_thr']:.2f} | "
+            f"{r['rate_max_ge_thr']:.2f} | {r['rate_max_ge_0.5']:.2f} | "
             f"{r['mean_lin_mad']:.3f} | {r['mean_mid']:.3f} | "
             f"{r['mean_stage_argmax_acc']:.3f} | {r['mean_stage_not_exceed']:.3f} | "
             f"{r['mean_stage_not_below']:.3f} | "
@@ -721,6 +840,14 @@ def main() -> None:
     parser.add_argument("--max-eps", type=int, default=None)
     parser.add_argument("--gt", action="store_true",
                         help="Overlay linear GT reference on full-success plots")
+    parser.add_argument("--success-threshold", type=float, default=0.95,
+                        help="Progress value above which a frame counts as a success terminal "
+                             "(also used for FailTerm/0-of-K detection). Default 0.95 per protocol.")
+    parser.add_argument("--mode", default="sync", choices=["sync", "async"],
+                        help="Eval window construction. 'sync' uses the offline real future "
+                             "frames per the model's delta indices (leak-free for closed val set). "
+                             "'async' uses HIL-SERL ring-buffer style: replicates the current "
+                             "frame for future deltas (no future leak — matches online inference).")
     args = parser.parse_args()
 
     ds = LeRobotDataset(repo_id=args.dataset)
@@ -759,7 +886,14 @@ def main() -> None:
                 s.eval()
         ext_image_keys = list(ext_model.config.image_keys or [ext_model.config.image_key])
         ext_state_key = ext_model.config.state_key
-        step = None  # unused in multi-cam branch
+        step = None  # not needed in sync multi-cam path
+        if args.mode == "async":
+            cfg = SARMRewardConfig(
+                type=args.type, pretrained_path=args.pretrained,
+                stats_dataset_repo_id=args.stats, device=args.device,
+                task=args.task, head_mode=args.head_mode, reward_mode="dense",
+            )
+            step = SARMRewardProcessorStep(config=cfg, terminate_on_success=False)
     else:
         cfg = SARMRewardConfig(
             type=args.type,
@@ -804,10 +938,16 @@ def main() -> None:
         m = ds.meta.episodes[ep]
         a, b = int(m["dataset_from_index"]), int(m["dataset_to_index"])
         if multi_cam:
-            progs, stage_probs, frames = run_episode_multicam(
-                ext_model, ext_preprocess, ext_image_keys, ext_state_key,
-                task_text=args.task, ds=ds, a=a, b=b, head_mode=args.head_mode,
-            )
+            if args.mode == "async":
+                progs, stage_probs, frames = run_episode_multicam_async(
+                    step, ds, a, b, image_keys=ext_image_keys,
+                    state_key=ext_state_key, head_mode=args.head_mode,
+                )
+            else:
+                progs, stage_probs, frames = run_episode_multicam(
+                    ext_model, ext_preprocess, ext_image_keys, ext_state_key,
+                    task_text=args.task, ds=ds, a=a, b=b, head_mode=args.head_mode,
+                )
         else:
             progs, stage_probs, frames = run_episode(step, ds, a, b, head_mode=args.head_mode)
 
@@ -853,7 +993,7 @@ def main() -> None:
         print(f"  ep {ep} ({em.bucket}): term={em.terminal:.3f} "
               f"max={em.max_prog:.3f} plateau_ok={em.peak_within_plateau}")
 
-    agg = aggregate(all_metrics, Gates())
+    agg = aggregate(all_metrics, Gates(success_threshold=args.success_threshold))
     metrics_path = out_dir / "metrics.json"
     metrics_path.write_text(json.dumps(
         {

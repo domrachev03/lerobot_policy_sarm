@@ -70,7 +70,14 @@ class SARMConfig(PreTrainedConfig):
     batch_size: int = 64
     clip_batch_size: int = 64
     dropout: float = 0.1
-    stage_loss_weight: float = 1.0  # Weight for stage classification loss when using subtask annotations
+    stage_loss_weight: float = 1.0  # Multiplied onto stage CE loss in the total loss.
+    gt_stage_ratio: float = 0.75  # Teacher-forcing rate. Lower = harder for stage_model to skip.
+    # Optional per-stage class weights for the stage CE loss.
+    # Length must equal the number of stages of each scheme used (sparse / dense
+    # share the list when `dual` mode and lengths match).
+    # If None: standard unweighted CE.
+    # If "inverse_freq": auto-compute from temporal_proportions at init.
+    stage_class_weights: list | str | None = None
 
     rewind_probability: float = 0.8
     language_perturbation_probability: float = 0.2

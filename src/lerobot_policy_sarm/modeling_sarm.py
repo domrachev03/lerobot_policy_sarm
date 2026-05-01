@@ -409,8 +409,26 @@ class SARMRewardModel(PreTrainedPolicy):
         self.stage_model.to(self.device)
         self.subtask_model.to(self.device)
 
-        # GT/predicted stage ratio for teacher forcing
-        self.gt_stage_ratio = 0.75
+        # Per-stage class weights for stage CE loss. Two modes:
+        #  - list[float]: explicit weights (length must match number of stages).
+        #  - "inverse_freq": auto from temporal_proportions (1 / max(p, eps)).
+        #  - None: standard unweighted CE.
+        self._sparse_class_weight = self._build_class_weights(
+            spec=getattr(config, "stage_class_weights", None),
+            num_classes=config.num_sparse_stages,
+            proportions=config.sparse_temporal_proportions,
+            scheme="sparse",
+        )
+        self._dense_class_weight = self._build_class_weights(
+            spec=getattr(config, "stage_class_weights", None),
+            num_classes=config.num_dense_stages or config.num_sparse_stages,
+            proportions=config.dense_temporal_proportions
+            or config.sparse_temporal_proportions,
+            scheme="dense",
+        )
+
+        # GT/predicted stage ratio for teacher forcing (overridable via cfg)
+        self.gt_stage_ratio = float(getattr(config, "gt_stage_ratio", 0.75))
 
         if config.uses_dual_heads:
             logging.info(
@@ -421,6 +439,48 @@ class SARMRewardModel(PreTrainedPolicy):
             logging.info(f"SARM initialized with sparse head only: {config.num_sparse_stages} stages")
 
         logging.info(f"SARM initialized on {self.device}")
+
+    def _build_class_weights(
+        self,
+        spec,
+        num_classes: int,
+        proportions: list | None,
+        scheme: str,
+    ) -> torch.Tensor | None:
+        """Build per-class weight tensor for stage CE loss.
+
+        Modes (driven by `spec`):
+          - None: no weighting (return None).
+          - "inverse_freq": weight_i = 1 / max(p_i, 1/(2*num_classes)),
+            renormalized so weights sum to num_classes.
+          - list[float] of length num_classes: explicit weights, also renormalized.
+        """
+        if spec is None:
+            return None
+        if isinstance(spec, str) and spec == "inverse_freq":
+            if proportions is None or len(proportions) != num_classes:
+                logging.warning(
+                    f"[stage_class_weights=inverse_freq] proportions missing/wrong length "
+                    f"for {scheme}: got {proportions}, num_classes={num_classes}. Falling back to None."
+                )
+                return None
+            eps = 1.0 / (2.0 * num_classes)
+            raw = torch.tensor([1.0 / max(float(p), eps) for p in proportions], dtype=torch.float32)
+        elif isinstance(spec, (list, tuple)):
+            if len(spec) != num_classes:
+                logging.warning(
+                    f"[stage_class_weights] length {len(spec)} != num_classes {num_classes} "
+                    f"for {scheme}. Falling back to None."
+                )
+                return None
+            raw = torch.tensor([float(w) for w in spec], dtype=torch.float32)
+        else:
+            logging.warning(f"[stage_class_weights] unsupported spec {spec!r}. Falling back to None.")
+            return None
+        # Renormalize so mean weight == 1 (preserves loss scale similar to unweighted CE).
+        raw = raw * (num_classes / raw.sum())
+        logging.info(f"[stage_class_weights] {scheme}: {raw.tolist()}")
+        return raw.to(self.device)
 
     def _load_proportions_from_json(self, path, annotation_type: str) -> tuple[list[str], list[float]]:
         """Load temporal proportions from a JSON file (preserving order)."""
@@ -691,14 +751,43 @@ class SARMRewardModel(PreTrainedPolicy):
         # Run subtask model with stage prior
         tau_pred = self.subtask_model(img_emb, lang_emb, state, lengths, stage_emb, scheme=scheme)
 
-        # Compute losses
-        stage_loss = F.cross_entropy(stage_pred.view(-1, num_classes), gt_stage.view(-1), reduction="mean")
-        subtask_loss = F.mse_loss(tau_pred, gt_tau, reduction="mean")
+        # Compute losses (apply config.stage_loss_weight — was previously dead code)
+        # Mask out padded positions (beyond `lengths[b]`) so they don't bias the
+        # loss toward stage=0,tau=0 (which is what zero-padded targets decode to).
+        B, T = gt_stage.shape
+        valid_mask = (
+            torch.arange(T, device=gt_stage.device).expand(B, T)
+            < lengths.to(gt_stage.device).unsqueeze(1)
+        )  # (B, T) bool
+        valid_mask_flat = valid_mask.view(-1)
+        stage_pred_flat = stage_pred.view(-1, num_classes)[valid_mask_flat]
+        gt_stage_flat = gt_stage.view(-1)[valid_mask_flat]
+        cw = self._sparse_class_weight if scheme == "sparse" else self._dense_class_weight
+        stage_loss = F.cross_entropy(
+            stage_pred_flat, gt_stage_flat, reduction="mean", weight=cw,
+        )
+        tau_pred_flat = tau_pred.view(-1)[valid_mask_flat] if tau_pred.dim() > 1 else tau_pred[valid_mask_flat]
+        gt_tau_flat = gt_tau.view(-1)[valid_mask_flat]
+        subtask_loss = F.mse_loss(tau_pred_flat, gt_tau_flat, reduction="mean")
+
+        # Diagnostic stats: entropy of stage_pred, argmax distribution, gt distribution.
+        with torch.no_grad():
+            stage_probs = F.softmax(stage_pred_flat, dim=-1)
+            stage_entropy = -(stage_probs * (stage_probs.clamp_min(1e-12).log())).sum(dim=-1).mean()
+            argmax_idx = stage_pred_flat.argmax(dim=-1)
+            argmax_dist = torch.bincount(argmax_idx, minlength=num_classes).float()
+            argmax_dist = argmax_dist / argmax_dist.sum().clamp_min(1)
+            gt_dist = torch.bincount(gt_stage_flat, minlength=num_classes).float()
+            gt_dist = gt_dist / gt_dist.sum().clamp_min(1)
 
         return {
             "stage_loss": stage_loss,
             "subtask_loss": subtask_loss,
-            "total_loss": stage_loss + subtask_loss,
+            "total_loss": float(self.config.stage_loss_weight) * stage_loss + subtask_loss,
+            "stage_entropy": float(stage_entropy.item()),
+            "stage_argmax_frac0": float(argmax_dist[0].item()),
+            "stage_argmax_frac_max": float(argmax_dist.max().item()),
+            "stage_gt_frac0": float(gt_dist[0].item()),
         }
 
     def forward(self, batch):
@@ -770,6 +859,10 @@ class SARMRewardModel(PreTrainedPolicy):
         )
         output_dict["sparse_stage_loss"] = sparse_result["stage_loss"].item()
         output_dict["sparse_subtask_loss"] = sparse_result["subtask_loss"].item()
+        output_dict["sparse_stage_entropy"] = sparse_result["stage_entropy"]
+        output_dict["sparse_argmax_frac0"] = sparse_result["stage_argmax_frac0"]
+        output_dict["sparse_argmax_frac_max"] = sparse_result["stage_argmax_frac_max"]
+        output_dict["sparse_gt_frac0"] = sparse_result["stage_gt_frac0"]
         total_loss = total_loss + sparse_result["total_loss"]
 
         # Dense training (if dual mode)
@@ -782,6 +875,8 @@ class SARMRewardModel(PreTrainedPolicy):
                 )
                 output_dict["dense_stage_loss"] = dense_result["stage_loss"].item()
                 output_dict["dense_subtask_loss"] = dense_result["subtask_loss"].item()
+                output_dict["dense_stage_entropy"] = dense_result["stage_entropy"]
+                output_dict["dense_argmax_frac_max"] = dense_result["stage_argmax_frac_max"]
                 total_loss = total_loss + dense_result["total_loss"]
 
         output_dict["total_loss"] = total_loss.item()

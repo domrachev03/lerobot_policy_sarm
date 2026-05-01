@@ -102,6 +102,25 @@ class SARMEncodingProcessorStep(ProcessorStep):
         self.clip_model.to(self.device)
         self.clip_model.eval()
 
+        # Optional pre-computed CLIP feature cache. SARM CLIP encoder is frozen
+        # and there's no per-step image augmentation, so caching is exact.
+        # Cache file at <ds_root>/meta/clip_cache.npz, keys = image_key with "."
+        # replaced by "__". Each holds (N_total_frames, 512) float32.
+        self._clip_cache: dict[str, np.ndarray] | None = None
+        if self.dataset_meta is not None:
+            cache_path = self.dataset_meta.root / "meta" / "clip_cache.npz"
+            if cache_path.exists():
+                npz = np.load(cache_path)
+                cache: dict[str, np.ndarray] = {}
+                for k in self.image_keys:
+                    npz_key = k.replace(".", "__")
+                    if npz_key in npz.files:
+                        cache[k] = npz[npz_key]
+                if len(cache) == len(self.image_keys):
+                    self._clip_cache = cache
+                    print(f"[SARMEncodingProcessorStep] CLIP cache loaded ({cache_path}): "
+                          f"{ {k: v.shape for k, v in cache.items()} }")
+
         self.verbs = ["move", "grasp", "rotate", "push", "pull", "slide", "lift", "place"]
         self.fake = Faker()
 
@@ -218,14 +237,18 @@ class SARMEncodingProcessorStep(ProcessorStep):
         max_rewind_steps = self.config.max_rewind_steps
         n_obs_frames = 1 + n_obs_steps  # 9 observation frames (including current)
 
-        # Rewind augmentation
+        # Rewind augmentation — decided PER SAMPLE so batches are heterogeneous
+        # in length+target distribution. Earlier code decided once per batch which
+        # produced strongly stage-0-dominated batches when rewind was off (padded
+        # positions all map to stage=0,tau=0 → trivial collapse attractor).
         rewind_steps = torch.zeros(batch_size, dtype=torch.int32)
-        apply_rewind = self.training and random.random() < self.config.rewind_probability
-
-        if apply_rewind and self.dataset_meta is not None:
+        if self.training and self.dataset_meta is not None:
+            rew_p = self.config.rewind_probability
             for b_idx, (ep_idx, frame_idx) in enumerate(
                 zip(episode_indices.tolist(), frame_indices.tolist(), strict=True)
             ):
+                if random.random() >= rew_p:
+                    continue
                 ep_idx, frame_idx = int(ep_idx), int(frame_idx)
                 ep_start = self.dataset_meta.episodes[ep_idx]["dataset_from_index"]
 
@@ -244,9 +267,34 @@ class SARMEncodingProcessorStep(ProcessorStep):
                 if valid_len < total_frames:
                     cam[b_idx, valid_len:] = 0
 
-        # Encode each cam's images with CLIP then stack: (B, N_cam, T, 512)
-        per_cam_feats = [self._encode_images_batch(cam) for cam in images_per_cam]
-        video_features = torch.stack(per_cam_feats, dim=1)  # (B, N, T, D)
+        if self._clip_cache is not None and self.dataset_meta is not None:
+            # Cached path: lookup pre-encoded features by global frame index.
+            # window frame_idx = anchor + delta, clamped to ep [start, end-1].
+            deltas = np.asarray(self.config.observation_delta_indices, dtype=np.int64)
+            assert deltas.shape[0] == total_frames, (
+                f"deltas {deltas.shape} vs frames {total_frames}"
+            )
+            target = frame_indices.astype(np.int64)[:, None] + deltas[None, :]  # (B, T)
+            for b_idx in range(batch_size):
+                ep = int(episode_indices[b_idx])
+                ep_start = int(self.dataset_meta.episodes[ep]["dataset_from_index"])
+                ep_end = int(self.dataset_meta.episodes[ep]["dataset_to_index"])
+                np.clip(target[b_idx], ep_start, ep_end - 1, out=target[b_idx])
+            per_cam_feats = []
+            for k in self.image_keys:
+                feat_np = self._clip_cache[k][target.reshape(-1)].reshape(batch_size, total_frames, -1)
+                feat = torch.from_numpy(feat_np).clone()  # (B, T, D)
+                # Zero rewind-masked frames to match non-cached path
+                for b_idx in range(batch_size):
+                    valid_len = lengths[b_idx].item()
+                    if valid_len < total_frames:
+                        feat[b_idx, valid_len:] = 0
+                per_cam_feats.append(feat)
+            video_features = torch.stack(per_cam_feats, dim=1)  # (B, N, T, D)
+        else:
+            # Encode each cam's images with CLIP then stack: (B, N_cam, T, 512)
+            per_cam_feats = [self._encode_images_batch(cam) for cam in images_per_cam]
+            video_features = torch.stack(per_cam_feats, dim=1)  # (B, N, T, D)
         observation["video_features"] = video_features
 
         state_key = self.config.state_key
