@@ -71,6 +71,7 @@ class SARMConfig(PreTrainedConfig):
     clip_batch_size: int = 64
     dropout: float = 0.1
     stage_loss_weight: float = 1.0  # Multiplied onto stage CE loss in the total loss.
+    progress_loss_weight: float = 1.0  # Multiplied onto MSE progress (subtask) loss.
     gt_stage_ratio: float = 0.75  # Teacher-forcing rate. Lower = harder for stage_model to skip.
     # Optional per-stage class weights for the stage CE loss.
     # Length must equal the number of stages of each scheme used (sparse / dense

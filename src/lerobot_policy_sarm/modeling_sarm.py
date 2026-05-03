@@ -783,7 +783,10 @@ class SARMRewardModel(PreTrainedPolicy):
         return {
             "stage_loss": stage_loss,
             "subtask_loss": subtask_loss,
-            "total_loss": float(self.config.stage_loss_weight) * stage_loss + subtask_loss,
+            "total_loss": (
+                float(self.config.stage_loss_weight) * stage_loss
+                + float(getattr(self.config, "progress_loss_weight", 1.0)) * subtask_loss
+            ),
             "stage_entropy": float(stage_entropy.item()),
             "stage_argmax_frac0": float(argmax_dist[0].item()),
             "stage_argmax_frac_max": float(argmax_dist.max().item()),
