@@ -437,6 +437,19 @@ class SARMRewardModel(PreTrainedPolicy):
         self.stage_model.to(self.device)
         self.subtask_model.to(self.device)
 
+        # Optional end-to-end CLIP fine-tuning. When freeze_clip=False, SARMRewardModel
+        # owns a CLIPModel submodule whose parameters appear in get_optim_params().
+        # The processor will receive this same instance via set_external_clip() and
+        # bypass its cache + @no_grad encoding so gradient flows back into CLIP.
+        self.clip_model = None
+        if not getattr(config, "freeze_clip", True):
+            from transformers import CLIPModel
+            clip_name = getattr(config, "clip_model_name", "openai/clip-vit-base-patch32")
+            self.clip_model = CLIPModel.from_pretrained(clip_name).to(self.device)
+            self.clip_model.train()
+            for p in self.clip_model.parameters():
+                p.requires_grad_(True)
+
         # Per-stage class weights for stage CE loss. Two modes:
         #  - list[float]: explicit weights (length must match number of stages).
         #  - "inverse_freq": auto from temporal_proportions (1 / max(p, eps)).
@@ -709,14 +722,29 @@ class SARMRewardModel(PreTrainedPolicy):
         return self.train(False)
 
     def parameters(self):
-        """Override to return trainable parameters from both models."""
+        """Override to return trainable parameters from both models (and CLIP if unfrozen)."""
         from itertools import chain
 
+        if self.clip_model is not None:
+            return chain(
+                self.stage_model.parameters(),
+                self.subtask_model.parameters(),
+                self.clip_model.parameters(),
+            )
         return chain(self.stage_model.parameters(), self.subtask_model.parameters())
 
     def get_optim_params(self):
-        """Override to return optimizer parameters from both models."""
-        return self.parameters()
+        """Optimizer params. When CLIP is unfrozen, returns 2 lr groups (CLIP separate)."""
+        if self.clip_model is None:
+            return list(self.stage_model.parameters()) + list(self.subtask_model.parameters())
+        from itertools import chain
+        sarm_params = list(chain(self.stage_model.parameters(), self.subtask_model.parameters()))
+        clip_params = list(self.clip_model.parameters())
+        clip_lr = float(getattr(self.config, "clip_lr", 5e-7))
+        return [
+            {"params": clip_params, "lr": clip_lr, "weight_decay": 1e-4},
+            {"params": sarm_params, "weight_decay": 1e-3},
+        ]
 
     def reset(self):
         """Required by PreTrainedPolicy but not used for reward models."""

@@ -124,6 +124,21 @@ class SARMEncodingProcessorStep(ProcessorStep):
 
         self.verbs = ["move", "grasp", "rotate", "push", "pull", "slide", "lift", "place"]
         self.fake = Faker()
+        # End-to-end CLIP fine-tune mode. When set via set_external_clip(), this
+        # processor uses the supplied CLIP (shared with SARMRewardModel) and
+        # encodes images WITH gradient flow (no @no_grad, no detach, no cache).
+        self._use_grad_clip = False
+
+    def set_external_clip(self, clip_model) -> None:
+        """Wire an externally-owned CLIP (e.g. SARMRewardModel.clip_model) into this
+        processor. Disables the cache and switches encode methods to gradient-tracked
+        path so backprop reaches CLIP. Called from lerobot_train factory hook when
+        SARMConfig.freeze_clip is False.
+        """
+        self.clip_model = clip_model
+        self._clip_cache = None
+        self._use_grad_clip = True
+        # Don't force .eval() — caller controls train/eval mode.
 
     def _find_episode_for_frame(self, frame_idx: int) -> int:
         """Find the episode index for a given frame index."""
@@ -453,7 +468,6 @@ class SARMEncodingProcessorStep(ProcessorStep):
         """Set evaluation mode (disable augmentations)."""
         return self.train(False)
 
-    @torch.no_grad()
     def _encode_images_batch(self, images: np.ndarray) -> torch.Tensor:
         """Encode a batch of images using CLIP.
 
@@ -463,6 +477,7 @@ class SARMEncodingProcessorStep(ProcessorStep):
         Returns:
             Encoded feature vectors with shape (B, T, 512)
         """
+        from contextlib import nullcontext
 
         batch_size, seq_length = images.shape[0], images.shape[1]
         images = images.reshape(batch_size * seq_length, *images.shape[2:])
@@ -483,46 +498,47 @@ class SARMEncodingProcessorStep(ProcessorStep):
 
             images_list.append(Image.fromarray(img))
 
+        # When end-to-end fine-tuning, keep grads + tensors on GPU; otherwise frozen path.
+        grad_ctx = nullcontext() if self._use_grad_clip else torch.no_grad()
         all_embeddings = []
-        for i in range(0, num_frames, self.config.clip_batch_size):
-            batch_imgs = images_list[i : i + self.config.clip_batch_size]
+        with grad_ctx:
+            for i in range(0, num_frames, self.config.clip_batch_size):
+                batch_imgs = images_list[i : i + self.config.clip_batch_size]
 
-            inputs = self.clip_processor(images=batch_imgs, return_tensors="pt")
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+                inputs = self.clip_processor(images=batch_imgs, return_tensors="pt")
+                inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
-            # Get image embeddings. transformers ≥5.x returns
-            # BaseModelOutputWithPooling; older returns a tensor directly.
-            out = self.clip_model.get_image_features(**inputs)
-            embeddings = (out.pooler_output if hasattr(out, "pooler_output") else out).detach().cpu()
+                out = self.clip_model.get_image_features(**inputs)
+                emb_raw = out.pooler_output if hasattr(out, "pooler_output") else out
+                if self._use_grad_clip:
+                    embeddings = emb_raw  # keep grad + GPU
+                else:
+                    embeddings = emb_raw.detach().cpu()
 
-            # Handle single frame case
-            if embeddings.dim() == 1:
-                embeddings = embeddings.unsqueeze(0)
+                # Handle single frame case
+                if embeddings.dim() == 1:
+                    embeddings = embeddings.unsqueeze(0)
 
-            all_embeddings.append(embeddings)
+                all_embeddings.append(embeddings)
 
         all_embeddings = torch.cat(all_embeddings)  # (B*T, 512)
         all_embeddings = all_embeddings.reshape(batch_size, seq_length, -1)  # (B, T, 512)
 
         return all_embeddings
 
-    @torch.no_grad()
     def _encode_text_clip(self, text: str, batch_size: int) -> torch.Tensor:
-        """Encode text using CLIP text encoder (per SARM paper A.4).
+        """Encode text using CLIP text encoder (per SARM paper A.4)."""
+        from contextlib import nullcontext
 
-        Args:
-            text: Task description text to encode
-            batch_size: Batch size to replicate for
-
-        Returns:
-            Encoded text features with shape (B, 512)
-        """
         inputs = self.clip_processor.tokenizer([text], return_tensors="pt", padding=True, truncation=True)
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
-        out = self.clip_model.get_text_features(**inputs)
-        text_embedding = (out.pooler_output if hasattr(out, "pooler_output") else out).detach().cpu()
-        text_embedding = text_embedding.expand(batch_size, -1)
+        grad_ctx = nullcontext() if self._use_grad_clip else torch.no_grad()
+        with grad_ctx:
+            out = self.clip_model.get_text_features(**inputs)
+            emb_raw = out.pooler_output if hasattr(out, "pooler_output") else out
+            text_embedding = emb_raw if self._use_grad_clip else emb_raw.detach().cpu()
+            text_embedding = text_embedding.expand(batch_size, -1)
 
         return text_embedding
 
