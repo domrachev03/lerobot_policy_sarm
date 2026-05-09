@@ -90,6 +90,7 @@ def compute_absolute_indices(
     ep_end: int,
     n_obs_steps: int,
     frame_gap: int = 30,
+    epstart_anchor: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute absolute frame indices with clamping for bidirectional observation sequence.
 
@@ -111,12 +112,14 @@ def compute_absolute_indices(
     Returns:
         Tuple of (indices, out_of_bounds_flags)
     """
-    half_steps = n_obs_steps // 2
-
-    # Bidirectional deltas: past + current + future
-    past_deltas = [-frame_gap * i for i in range(half_steps, 0, -1)]
-    future_deltas = [frame_gap * i for i in range(1, half_steps + 1)]
-    delta_indices = past_deltas + [0] + future_deltas
+    if epstart_anchor:
+        # Paper-style: token[0] = ep_start, then n_obs_steps frames sweeping forward at gap
+        delta_indices = [-1_000_000] + [frame_gap * i for i in range(n_obs_steps)]
+    else:
+        half_steps = n_obs_steps // 2
+        past_deltas = [-frame_gap * i for i in range(half_steps, 0, -1)]
+        future_deltas = [frame_gap * i for i in range(1, half_steps + 1)]
+        delta_indices = past_deltas + [0] + future_deltas
 
     frames = []
     out_of_bounds = []
@@ -126,8 +129,9 @@ def compute_absolute_indices(
         # Clamp to episode bounds (duplicate boundary frames for out-of-bounds)
         clamped_idx = max(ep_start, min(ep_end - 1, target_idx))
         frames.append(clamped_idx)
-        # Flag as out-of-bounds if clamping occurred
-        out_of_bounds.append(1 if target_idx != clamped_idx else 0)
+        # Flag as out-of-bounds if clamping occurred (skip flag for sentinel — intentional)
+        is_oob = target_idx != clamped_idx and delta != -1_000_000
+        out_of_bounds.append(1 if is_oob else 0)
 
     return torch.tensor(frames), torch.tensor(out_of_bounds)
 

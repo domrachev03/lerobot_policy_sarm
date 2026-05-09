@@ -97,8 +97,9 @@ class SARMEncodingProcessorStep(ProcessorStep):
             self.config.device if self.config.device else "cuda" if torch.cuda.is_available() else "cpu"
         )
 
-        self.clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
-        self.clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32", use_fast=True)
+        clip_name = getattr(config, "clip_model_name", "openai/clip-vit-base-patch32")
+        self.clip_model = CLIPModel.from_pretrained(clip_name)
+        self.clip_processor = CLIPProcessor.from_pretrained(clip_name, use_fast=True)
         self.clip_model.to(self.device)
         self.clip_model.eval()
 
@@ -317,6 +318,12 @@ class SARMEncodingProcessorStep(ProcessorStep):
                 state_tensor[b_idx, valid_len:] = 0  # Zero out frames beyond valid length
 
         observation["state_features"] = pad_state_to_max_dim(state_tensor, self.config.max_state_dim)
+        if getattr(self.config, "disable_state", False):
+            observation["state_features"] = torch.zeros_like(observation["state_features"])
+        # Add Gaussian noise to state during training (anti-shortcut augmentation)
+        noise_std = float(getattr(self.config, "state_noise_std", 0.0))
+        if self.training and noise_std > 0.0:
+            observation["state_features"] = observation["state_features"] + torch.randn_like(observation["state_features"]) * noise_std
 
         task = comp_data.get("task")
         if isinstance(task, list):
@@ -334,30 +341,21 @@ class SARMEncodingProcessorStep(ProcessorStep):
         # Store lengths for model
         observation["lengths"] = lengths
 
-        # When language is perturbed, targets are zero so perturbed samples don't contribute to progress loss
+        # Per Agent A audit: paper does NOT zero targets when language is perturbed.
+        # Compute correct targets always; perturbation only changes the language input.
         if self.dataset_meta is not None:
             episodes_df = self.dataset_meta.episodes.to_pandas()
 
-            # Generate sparse targets
             if self.sparse_temporal_proportions is not None:
-                if apply_perturbation:
-                    # Zero targets when language is perturbed
-                    sparse_targets = torch.zeros(batch_size, total_frames, dtype=torch.float32)
-                else:
-                    sparse_targets = self._compute_batch_targets(
-                        frame_indices, episode_indices, lengths, rewind_steps, episodes_df, "sparse"
-                    )
+                sparse_targets = self._compute_batch_targets(
+                    frame_indices, episode_indices, lengths, rewind_steps, episodes_df, "sparse"
+                )
                 observation["sparse_targets"] = sparse_targets
 
-            # Generate dense targets (for dual mode)
             if self.config.uses_dual_heads and self.dense_temporal_proportions is not None:
-                if apply_perturbation:
-                    # Zero targets when language is perturbed
-                    dense_targets = torch.zeros(batch_size, total_frames, dtype=torch.float32)
-                else:
-                    dense_targets = self._compute_batch_targets(
-                        frame_indices, episode_indices, lengths, rewind_steps, episodes_df, "dense"
-                    )
+                dense_targets = self._compute_batch_targets(
+                    frame_indices, episode_indices, lengths, rewind_steps, episodes_df, "dense"
+                )
                 observation["dense_targets"] = dense_targets
 
         new_transition[TransitionKey.OBSERVATION] = observation
@@ -396,7 +394,8 @@ class SARMEncodingProcessorStep(ProcessorStep):
 
             # Compute observation frame indices
             obs_indices, _ = compute_absolute_indices(
-                frame_idx, ep_start, ep_end, n_obs_steps, frame_gap=frame_gap
+                frame_idx, ep_start, ep_end, n_obs_steps, frame_gap=frame_gap,
+                epstart_anchor=getattr(self.config, "epstart_anchor", False),
             )
             obs_indices = obs_indices.tolist()
 

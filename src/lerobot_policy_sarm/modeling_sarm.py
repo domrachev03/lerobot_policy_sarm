@@ -66,10 +66,13 @@ class StageTransformer(nn.Module):
         num_cameras: int = 1,
         num_classes_sparse: int = 4,
         num_classes_dense: int = 8,
+        use_causal_mask: bool = True,
+        mlp_heads: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
         self.num_cameras = num_cameras
+        self.use_causal_mask = use_causal_mask
 
         # Projections
         self.lang_proj = nn.Linear(text_emb_dim, d_model)
@@ -93,10 +96,15 @@ class StageTransformer(nn.Module):
         )
 
         # Scheme-specific heads
+        def _mk_head(out_dim: int) -> nn.Module:
+            if mlp_heads:
+                return nn.Sequential(nn.Linear(d_model, 512), nn.ReLU(), nn.Linear(512, out_dim))
+            return nn.Linear(d_model, out_dim)
+
         self.heads = nn.ModuleDict(
             {
-                "sparse": nn.Linear(d_model, num_classes_sparse),
-                "dense": nn.Linear(d_model, num_classes_dense),
+                "sparse": _mk_head(num_classes_sparse),
+                "dense": _mk_head(num_classes_dense),
             }
         )
 
@@ -165,11 +173,12 @@ class StageTransformer(nn.Module):
         base_mask = torch.arange(T, device=device).expand(B, T) >= lengths.unsqueeze(1)  # (B, T)
         mask = base_mask.unsqueeze(1).expand(B, N + 2, T).reshape(B, (N + 2) * T)
 
-        # Create causal mask
-        causal_mask = torch.triu(torch.ones(L, L, device=device, dtype=torch.bool), diagonal=1)
-
         # Encode
-        h = self.transformer(x_tokens, mask=causal_mask, src_key_padding_mask=mask, is_causal=True)
+        if self.use_causal_mask:
+            causal_mask = torch.triu(torch.ones(L, L, device=device, dtype=torch.bool), diagonal=1)
+            h = self.transformer(x_tokens, mask=causal_mask, src_key_padding_mask=mask, is_causal=True)
+        else:
+            h = self.transformer(x_tokens, src_key_padding_mask=mask)
 
         # Reshape and fuse
         h = h.view(B, N + 2, T, D).permute(0, 2, 1, 3).reshape(B, T, (N + 2) * D)
@@ -201,15 +210,23 @@ class SubtaskTransformer(nn.Module):
         n_heads: int = 8,
         dropout: float = 0.1,
         num_cameras: int = 1,
+        use_causal_mask: bool = True,
+        mlp_heads: bool = False,
+        max_stages: int = 16,
     ):
         super().__init__()
         self.d_model = d_model
         self.num_cameras = num_cameras
+        self.use_causal_mask = use_causal_mask
 
         # Projections
         self.lang_proj = nn.Linear(text_emb_dim, d_model)
         self.visual_proj = nn.Linear(vis_emb_dim, d_model)
         self.state_proj = nn.Linear(state_dim, d_model)
+        # Learned stage prior projection (from one-hot to d_model). Per Agent A audit:
+        # zero-pad-to-dmodel makes stage prior rank<=C in d_model space (under-conditioned).
+        # nn.Linear on one-hot is equivalent to nn.Embedding lookup but accepts one-hot input.
+        self.stage_prior_proj = nn.Linear(max_stages, d_model, bias=False)
 
         # Encoder
         enc = nn.TransformerEncoderLayer(d_model, n_heads, 4 * d_model, dropout, batch_first=True)
@@ -228,10 +245,15 @@ class SubtaskTransformer(nn.Module):
         )
 
         # Scheme-specific regression heads
+        def _mk_head() -> nn.Module:
+            if mlp_heads:
+                return nn.Sequential(nn.Linear(d_model, 512), nn.ReLU(), nn.Linear(512, 1))
+            return nn.Linear(d_model, 1)
+
         self.heads = nn.ModuleDict(
             {
-                "sparse": nn.Linear(d_model, 1),
-                "dense": nn.Linear(d_model, 1),
+                "sparse": _mk_head(),
+                "dense": _mk_head(),
             }
         )
 
@@ -248,7 +270,7 @@ class SubtaskTransformer(nn.Module):
 
     def _stage_to_dmodel(self, stage_prior: torch.Tensor) -> torch.Tensor:
         """
-        Deterministic projection of one-hot stage to d_model by pad/truncate.
+        Learned projection of one-hot stage to d_model.
 
         Args:
             stage_prior: One-hot stage embedding (B, 1, T, C)
@@ -256,15 +278,15 @@ class SubtaskTransformer(nn.Module):
         Returns:
             Projected stage embedding (B, 1, T, d_model)
         """
+        # Pad C up to max_stages (=stage_prior_proj.in_features) if needed.
         B, one, T, C = stage_prior.shape  # noqa: N806
-        D = self.d_model  # noqa: N806
-        if D == C:
-            return stage_prior
-        elif D > C:
-            pad = torch.zeros(B, one, T, D - C, device=stage_prior.device, dtype=stage_prior.dtype)
-            return torch.cat([stage_prior, pad], dim=-1)
-        else:
-            return stage_prior[..., :D]
+        max_in = self.stage_prior_proj.in_features
+        if C < max_in:
+            pad = torch.zeros(B, one, T, max_in - C, device=stage_prior.device, dtype=stage_prior.dtype)
+            stage_prior = torch.cat([stage_prior, pad], dim=-1)
+        elif C > max_in:
+            stage_prior = stage_prior[..., :max_in]
+        return self.stage_prior_proj(stage_prior)
 
     def forward(
         self,
@@ -316,11 +338,12 @@ class SubtaskTransformer(nn.Module):
         base_mask = torch.arange(T, device=device).expand(B, T) >= lengths.unsqueeze(1)
         mask = base_mask.unsqueeze(1).expand(B, N + 3, T).reshape(B, (N + 3) * T)
 
-        # Create causal mask
-        causal_mask = torch.triu(torch.ones(L, L, device=device, dtype=torch.bool), diagonal=1)
-
         # Encode
-        h = self.transformer(x_tokens, mask=causal_mask, src_key_padding_mask=mask, is_causal=True)
+        if self.use_causal_mask:
+            causal_mask = torch.triu(torch.ones(L, L, device=device, dtype=torch.bool), diagonal=1)
+            h = self.transformer(x_tokens, mask=causal_mask, src_key_padding_mask=mask, is_causal=True)
+        else:
+            h = self.transformer(x_tokens, src_key_padding_mask=mask)
 
         # Reshape and fuse
         h = h.view(B, N + 3, T, D)
@@ -393,6 +416,8 @@ class SARMRewardModel(PreTrainedPolicy):
             num_cameras=config.num_cameras,
             num_classes_sparse=config.num_sparse_stages,
             num_classes_dense=config.num_dense_stages or config.num_sparse_stages,
+            use_causal_mask=config.use_causal_mask,
+            mlp_heads=config.mlp_heads,
         )
 
         self.subtask_model = SubtaskTransformer(
@@ -404,6 +429,9 @@ class SARMRewardModel(PreTrainedPolicy):
             n_heads=config.num_heads,
             dropout=config.dropout,
             num_cameras=config.num_cameras,
+            use_causal_mask=config.use_causal_mask,
+            mlp_heads=config.mlp_heads,
+            max_stages=max(16, config.num_sparse_stages, config.num_dense_stages or 0),
         )
 
         self.stage_model.to(self.device)

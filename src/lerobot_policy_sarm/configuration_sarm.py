@@ -62,6 +62,7 @@ class SARMConfig(PreTrainedConfig):
     # Architecture params
     image_dim: int = 512
     text_dim: int = 512
+    clip_model_name: str = "openai/clip-vit-base-patch32"
     hidden_dim: int = 768
     num_heads: int = 12
     num_layers: int = 8
@@ -72,6 +73,10 @@ class SARMConfig(PreTrainedConfig):
     dropout: float = 0.1
     stage_loss_weight: float = 1.0  # Multiplied onto stage CE loss in the total loss.
     progress_loss_weight: float = 1.0  # Multiplied onto MSE progress (subtask) loss.
+    peak_lr: float = 5e-5  # Override peak learning rate for cosine schedule.
+    decay_lr: float = 5e-6  # Override end LR.
+    num_warmup_steps: int = 500
+    num_decay_steps: int = 50000  # Total scheduler horizon (for cosine fit).
     gt_stage_ratio: float = 0.75  # Teacher-forcing rate. Lower = harder for stage_model to skip.
     # Optional per-stage class weights for the stage CE loss.
     # Length must equal the number of stages of each scheme used (sparse / dense
@@ -82,6 +87,18 @@ class SARMConfig(PreTrainedConfig):
 
     rewind_probability: float = 0.8
     language_perturbation_probability: float = 0.2
+    use_causal_mask: bool = True  # M2: paper uses bidirectional aggregator
+    mlp_heads: bool = False  # M3: paper uses 2-layer MLP hidden=512 instead of 1-layer Linear
+    disable_state: bool = False  # If True, zero proprio state (forces vision-only learning)
+    epstart_anchor: bool = False  # M4: paper anchors token[0] to literal ep_start, then 8 forward at gap
+    freeze_clip: bool = True  # If False, fine-tune CLIP end-to-end (skips cache, enables grad in encode)
+    clip_lr: float = 5e-7  # Separate LR for CLIP backbone when freeze_clip=False
+    stage_balanced_sampling: bool = False  # If True, train uses WeightedRandomSampler so each stage equally represented
+    # Anti-shortcut augmentations
+    state_noise_std: float = 0.0  # Gaussian noise stddev added to proprio state during training
+    time_warp_prob: float = 0.0  # Probability of time-warping frame_gap during training (per sample)
+    time_warp_min: float = 0.5  # Min frame_gap multiplier
+    time_warp_max: float = 1.5  # Max frame_gap multiplier
 
     # Sparse annotations (high-level stages)
     num_sparse_stages: int = 1
@@ -200,10 +217,10 @@ class SARMConfig(PreTrainedConfig):
     def get_scheduler_preset(self) -> CosineDecayWithWarmupSchedulerConfig:
         """Get default learning rate scheduler configuration."""
         return CosineDecayWithWarmupSchedulerConfig(
-            peak_lr=5e-5,
-            decay_lr=5e-6,
-            num_warmup_steps=500,
-            num_decay_steps=50000,
+            peak_lr=float(self.peak_lr),
+            decay_lr=float(self.decay_lr),
+            num_warmup_steps=int(self.num_warmup_steps),
+            num_decay_steps=int(self.num_decay_steps),
         )
 
     def validate_features(self) -> None:
@@ -238,19 +255,21 @@ class SARMConfig(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Bidirectional frame sampling centered on target frame.
+        """Frame sampling deltas relative to current frame.
 
-        Example with n_obs_steps=8, gap=30:
-        Before: [-120, -90, -60, -30]  (4 frames)
-        Current: [0]                   (1 frame)
-        After:  [30, 60, 90, 120]      (4 frames)
-        Total: 9 frames
+        Default (bidirectional centered): [-4*gap, -3*gap, ..., 0, ..., +4*gap] for n_obs=8.
+        epstart_anchor mode (paper-style): [-INF, 0, gap, 2*gap, ..., 7*gap] — first slot
+          clamps to episode start (LeRobotDataset clamps frame_idx to ep boundaries),
+          remaining 8 frames sweep forward from current at frame_gap stride.
         """
-        half_steps = self.n_obs_steps // 2
-
-        past_deltas = [-self.frame_gap * i for i in range(half_steps, 0, -1)]
-        future_deltas = [self.frame_gap * i for i in range(1, half_steps + 1)]
-        obs_deltas = past_deltas + [0] + future_deltas
+        if self.epstart_anchor:
+            # Sentinel -10^6 clamps to ep_start via dataset boundary clamping.
+            obs_deltas = [-1_000_000] + [self.frame_gap * i for i in range(self.n_obs_steps)]
+        else:
+            half_steps = self.n_obs_steps // 2
+            past_deltas = [-self.frame_gap * i for i in range(half_steps, 0, -1)]
+            future_deltas = [self.frame_gap * i for i in range(1, half_steps + 1)]
+            obs_deltas = past_deltas + [0] + future_deltas
 
         # Rewind placeholders
         rewind_deltas = [-self.frame_gap * (i + 1) for i in range(self.max_rewind_steps)]

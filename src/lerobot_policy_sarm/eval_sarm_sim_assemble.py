@@ -69,7 +69,9 @@ def run_episode_multicam(
     cfg = model.config
     delta = list(cfg.observation_delta_indices)
     n_obs = cfg.n_obs_steps
-    center_idx = n_obs // 2  # index of current frame in obs window
+    # Centre slot = obs frame at delta=0 ("current"). epstart_anchor puts ep_start at slot 0,
+    # so delta=0 lives at slot 1; bidirectional puts delta=0 at slot n_obs//2.
+    center_idx = 1 if getattr(cfg, "epstart_anchor", False) else (n_obs // 2)
 
     ep_len = b - a
     progresses = np.zeros(ep_len)
