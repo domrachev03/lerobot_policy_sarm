@@ -312,6 +312,7 @@ class EpMetrics:
     n_stages_gt: int
     bucket: str
     terminal: float
+    terminal_max5: float
     max_prog: float
     mean_mid: float
     mean_terminal: float
@@ -458,6 +459,7 @@ def compute_ep_metrics(
     bucket = f"{n_stages_gt}-of-{total_stages_gt}" if not is_full else "full"
 
     terminal = float(progs[-1])
+    terminal_max5 = float(progs[max(0, ep_len - 5):].max())
     max_prog = float(progs.max())
     mid_idx = ep_len // 2
     mean_mid = float(progs[max(0, mid_idx - 3) : mid_idx + 4].mean())
@@ -515,6 +517,7 @@ def compute_ep_metrics(
         n_stages_gt=n_stages_gt,
         bucket=bucket,
         terminal=terminal,
+        terminal_max5=terminal_max5,
         max_prog=max_prog,
         mean_mid=mean_mid,
         mean_terminal=mean_terminal,
@@ -707,6 +710,12 @@ def aggregate(metrics: list[EpMetrics], gates: Gates) -> dict:
             "value": float(np.mean(terms >= gates.success_threshold)),
             "gate": gates.succ_terminal_min_rate,
             "pass": bool(np.mean(terms >= gates.success_threshold) >= gates.succ_terminal_min_rate),
+        }
+        terms_max5 = np.array([x.terminal_max5 for x in full_metrics])
+        gates_result["succ_term_max5_rate"] = {
+            "value": float(np.mean(terms_max5 >= gates.success_threshold)),
+            "gate": gates.succ_terminal_min_rate,
+            "pass": bool(np.mean(terms_max5 >= gates.success_threshold) >= gates.succ_terminal_min_rate),
         }
         gates_result["lin_mad"] = {
             "value": float(np.nanmean(lin_mads)),
