@@ -97,9 +97,19 @@ class SARMEncodingProcessorStep(ProcessorStep):
             self.config.device if self.config.device else "cuda" if torch.cuda.is_available() else "cpu"
         )
 
-        clip_name = getattr(config, "clip_model_name", "openai/clip-vit-base-patch32")
-        self.clip_model = CLIPModel.from_pretrained(clip_name)
-        self.clip_processor = CLIPProcessor.from_pretrained(clip_name, use_fast=True)
+        # Vision backbone dispatch: "clip" (default) or "dinov2".
+        # DINOv2 has no text encoder — text encoding is disabled when selected.
+        self._backbone = getattr(config, "vision_backbone", "clip")
+        self._use_text = bool(getattr(config, "use_text", True)) and self._backbone != "dinov2"
+        if self._backbone == "dinov2":
+            from transformers import AutoImageProcessor, Dinov2Model
+            dino_name = getattr(config, "dinov2_model_name", "facebook/dinov2-base")
+            self.clip_model = Dinov2Model.from_pretrained(dino_name)
+            self.clip_processor = AutoImageProcessor.from_pretrained(dino_name, use_fast=True)
+        else:
+            clip_name = getattr(config, "clip_model_name", "openai/clip-vit-base-patch32")
+            self.clip_model = CLIPModel.from_pretrained(clip_name)
+            self.clip_processor = CLIPProcessor.from_pretrained(clip_name, use_fast=True)
         self.clip_model.to(self.device)
         self.clip_model.eval()
 
@@ -350,8 +360,17 @@ class SARMEncodingProcessorStep(ProcessorStep):
         if apply_perturbation:
             task = self._generate_perturbed_task()
 
-        # Encode text with CLIP
-        observation["text_features"] = self._encode_text_clip(task, batch_size)
+        # Text encoding. Skip entirely when text-stream is disabled (e.g.
+        # DINOv2 backbone has no text encoder) — model.forward will
+        # substitute zeros and the lang_proj branch is bypassed by use_text=False.
+        if self._use_text:
+            observation["text_features"] = self._encode_text_clip(task, batch_size)
+        else:
+            # Zero placeholder so downstream code paths that touch
+            # observation["text_features"] without checking remain safe.
+            observation["text_features"] = torch.zeros(
+                batch_size, int(self.config.text_dim), dtype=torch.float32
+            )
 
         # Store lengths for model
         observation["lengths"] = lengths
@@ -508,8 +527,16 @@ class SARMEncodingProcessorStep(ProcessorStep):
                 inputs = self.clip_processor(images=batch_imgs, return_tensors="pt")
                 inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
-                out = self.clip_model.get_image_features(**inputs)
-                emb_raw = out.pooler_output if hasattr(out, "pooler_output") else out
+                # Backbone dispatch.
+                # CLIP-B/32: get_image_features -> (B, 512) projected image embeds.
+                # DINOv2: forward(pixel_values).last_hidden_state -> (B, 257, 768);
+                #         pool with [CLS] (first token) -> (B, 768).
+                if self._backbone == "dinov2":
+                    out = self.clip_model(**inputs)
+                    emb_raw = out.last_hidden_state[:, 0, :]  # CLS pooling
+                else:
+                    out = self.clip_model.get_image_features(**inputs)
+                    emb_raw = out.pooler_output if hasattr(out, "pooler_output") else out
                 if self._use_grad_clip:
                     embeddings = emb_raw  # keep grad + GPU
                 else:
@@ -521,8 +548,8 @@ class SARMEncodingProcessorStep(ProcessorStep):
 
                 all_embeddings.append(embeddings)
 
-        all_embeddings = torch.cat(all_embeddings)  # (B*T, 512)
-        all_embeddings = all_embeddings.reshape(batch_size, seq_length, -1)  # (B, T, 512)
+        all_embeddings = torch.cat(all_embeddings)  # (B*T, D)
+        all_embeddings = all_embeddings.reshape(batch_size, seq_length, -1)  # (B, T, D)
 
         return all_embeddings
 

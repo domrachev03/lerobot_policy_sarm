@@ -68,14 +68,17 @@ class StageTransformer(nn.Module):
         num_classes_dense: int = 8,
         use_causal_mask: bool = True,
         mlp_heads: bool = False,
+        use_text: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
         self.num_cameras = num_cameras
         self.use_causal_mask = use_causal_mask
+        self.use_text = use_text
 
-        # Projections
-        self.lang_proj = nn.Linear(text_emb_dim, d_model)
+        # Projections — lang_proj only created when use_text=True.
+        if use_text:
+            self.lang_proj = nn.Linear(text_emb_dim, d_model)
         self.visual_proj = nn.Linear(vis_emb_dim, d_model)
         self.state_proj = nn.Linear(state_dim, d_model)
 
@@ -87,8 +90,9 @@ class StageTransformer(nn.Module):
         self.first_pos = nn.Parameter(torch.zeros(1, d_model))
 
         # Shared fusion MLP
-        # Fuses (num_cameras + 2) streams: cameras + lang + state
-        fused_in = d_model * (num_cameras + 2)
+        # Fuses (num_cameras + 1[+1 if use_text]) streams: cameras + (lang) + state
+        _n_streams = num_cameras + (2 if use_text else 1)
+        fused_in = d_model * _n_streams
         self.fusion_backbone = nn.Sequential(
             nn.LayerNorm(fused_in),
             nn.Linear(fused_in, d_model),
@@ -156,22 +160,25 @@ class StageTransformer(nn.Module):
         # Project inputs
         vis_proj = self.visual_proj(img_seq)  # (B, N, T, D)
         state_proj = self.state_proj(state).unsqueeze(1)  # (B, 1, T, D)
-        lang_proj = self._prep_lang(lang_emb, B, T, D)  # (B, 1, T, D)
-
-        # Concatenate streams
-        # cameras + lang + state -> (B, N+2, T, D)
-        x = torch.cat([vis_proj, lang_proj, state_proj], dim=1)
+        # Concatenate streams: cameras + (lang if used) + state
+        if self.use_text:
+            lang_proj = self._prep_lang(lang_emb, B, T, D)  # (B, 1, T, D)
+            x = torch.cat([vis_proj, lang_proj, state_proj], dim=1)
+            n_extra = 2  # lang + state
+        else:
+            x = torch.cat([vis_proj, state_proj], dim=1)
+            n_extra = 1  # state only
 
         # Add positional bias to first visual frame
         x[:, :N, 0, :] = x[:, :N, 0, :] + self.first_pos
 
         # Flatten to tokens for Transformer
-        x_tokens = x.view(B, (N + 2) * T, D)
+        x_tokens = x.view(B, (N + n_extra) * T, D)
         L = x_tokens.size(1)  # noqa: N806
 
         # Create padding mask
         base_mask = torch.arange(T, device=device).expand(B, T) >= lengths.unsqueeze(1)  # (B, T)
-        mask = base_mask.unsqueeze(1).expand(B, N + 2, T).reshape(B, (N + 2) * T)
+        mask = base_mask.unsqueeze(1).expand(B, N + n_extra, T).reshape(B, (N + n_extra) * T)
 
         # Encode
         if self.use_causal_mask:
@@ -181,7 +188,7 @@ class StageTransformer(nn.Module):
             h = self.transformer(x_tokens, src_key_padding_mask=mask)
 
         # Reshape and fuse
-        h = h.view(B, N + 2, T, D).permute(0, 2, 1, 3).reshape(B, T, (N + 2) * D)
+        h = h.view(B, N + n_extra, T, D).permute(0, 2, 1, 3).reshape(B, T, (N + n_extra) * D)
         fused = self.fusion_backbone(h)  # (B, T, D)
 
         # Scheme-specific logits
@@ -213,14 +220,17 @@ class SubtaskTransformer(nn.Module):
         use_causal_mask: bool = True,
         mlp_heads: bool = False,
         max_stages: int = 16,
+        use_text: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
         self.num_cameras = num_cameras
         self.use_causal_mask = use_causal_mask
+        self.use_text = use_text
 
-        # Projections
-        self.lang_proj = nn.Linear(text_emb_dim, d_model)
+        # Projections — lang_proj only created when use_text=True.
+        if use_text:
+            self.lang_proj = nn.Linear(text_emb_dim, d_model)
         self.visual_proj = nn.Linear(vis_emb_dim, d_model)
         self.state_proj = nn.Linear(state_dim, d_model)
         # Learned stage prior projection (from one-hot to d_model). Per Agent A audit:
@@ -236,8 +246,10 @@ class SubtaskTransformer(nn.Module):
         self.first_pos = nn.Parameter(torch.zeros(1, d_model))
 
         # Shared fusion backbone
-        # Fuses (num_cameras + 3) streams: cameras + lang + state + stage_emb
-        fused_in = d_model * (num_cameras + 3)
+        # Fuses (num_cameras + 2[+1 if use_text]) streams:
+        # cameras + (lang) + state + stage_emb
+        _n_streams = num_cameras + (3 if use_text else 2)
+        fused_in = d_model * _n_streams
         self.fusion_backbone = nn.Sequential(
             nn.LayerNorm(fused_in),
             nn.Linear(fused_in, d_model),
@@ -320,23 +332,26 @@ class SubtaskTransformer(nn.Module):
         # Project inputs
         vis_proj = self.visual_proj(img_seq)  # (B, N, T, D)
         state_proj = self.state_proj(state).unsqueeze(1)  # (B, 1, T, D)
-        lang_proj = self._prep_lang(lang_emb, B, T, D)  # (B, 1, T, D)
         stage_emb = self._stage_to_dmodel(stage_prior)  # (B, 1, T, D)
 
-        # Concatenate all streams
-        # cameras + lang + state + stage_emb -> (B, N+3, T, D)
-        x = torch.cat([vis_proj, lang_proj, state_proj, stage_emb], dim=1)
+        if self.use_text:
+            lang_proj = self._prep_lang(lang_emb, B, T, D)  # (B, 1, T, D)
+            x = torch.cat([vis_proj, lang_proj, state_proj, stage_emb], dim=1)
+            n_extra = 3  # lang + state + stage
+        else:
+            x = torch.cat([vis_proj, state_proj, stage_emb], dim=1)
+            n_extra = 2  # state + stage
 
         # Add positional bias to first visual frame
         x[:, :N, 0, :] = x[:, :N, 0, :] + self.first_pos
 
         # Flatten to tokens
-        x_tokens = x.view(B, (N + 3) * T, D)
+        x_tokens = x.view(B, (N + n_extra) * T, D)
         L = x_tokens.size(1)  # noqa: N806
 
         # Create padding mask
         base_mask = torch.arange(T, device=device).expand(B, T) >= lengths.unsqueeze(1)
-        mask = base_mask.unsqueeze(1).expand(B, N + 3, T).reshape(B, (N + 3) * T)
+        mask = base_mask.unsqueeze(1).expand(B, N + n_extra, T).reshape(B, (N + n_extra) * T)
 
         # Encode
         if self.use_causal_mask:
@@ -346,8 +361,8 @@ class SubtaskTransformer(nn.Module):
             h = self.transformer(x_tokens, src_key_padding_mask=mask)
 
         # Reshape and fuse
-        h = h.view(B, N + 3, T, D)
-        h_flat = h.permute(0, 2, 1, 3).reshape(B, T, (N + 3) * D)
+        h = h.view(B, N + n_extra, T, D)
+        h_flat = h.permute(0, 2, 1, 3).reshape(B, T, (N + n_extra) * D)
         fused = self.fusion_backbone(h_flat)  # (B, T, D)
 
         # Scheme-specific regression head -> sigmoid
@@ -404,10 +419,19 @@ class SARMRewardModel(PreTrainedPolicy):
         elif dataset_meta is not None:
             self._load_temporal_proportions(dataset_meta)
 
+        # Resolve effective visual embed dim (CLIP-B/32=512, DINOv2-base=768).
+        # `vis_emb_dim_override` wins if set; else default by backbone choice.
+        _backbone = getattr(config, "vision_backbone", "clip")
+        _vis_dim = getattr(config, "vis_emb_dim_override", None)
+        if _vis_dim is None:
+            _vis_dim = 768 if _backbone == "dinov2" else int(config.image_dim)
+        # DINOv2 has no text encoder — force use_text=False when selected.
+        _use_text = bool(getattr(config, "use_text", True)) and _backbone != "dinov2"
+
         # Create two separate models
         self.stage_model = StageTransformer(
             d_model=config.hidden_dim,
-            vis_emb_dim=config.image_dim,
+            vis_emb_dim=int(_vis_dim),
             text_emb_dim=config.text_dim,
             state_dim=config.max_state_dim,
             n_layers=config.num_layers,
@@ -418,11 +442,12 @@ class SARMRewardModel(PreTrainedPolicy):
             num_classes_dense=config.num_dense_stages or config.num_sparse_stages,
             use_causal_mask=config.use_causal_mask,
             mlp_heads=config.mlp_heads,
+            use_text=_use_text,
         )
 
         self.subtask_model = SubtaskTransformer(
             d_model=config.hidden_dim,
-            vis_emb_dim=config.image_dim,
+            vis_emb_dim=int(_vis_dim),
             text_emb_dim=config.text_dim,
             state_dim=config.max_state_dim,
             n_layers=config.num_layers,
@@ -432,20 +457,32 @@ class SARMRewardModel(PreTrainedPolicy):
             use_causal_mask=config.use_causal_mask,
             mlp_heads=config.mlp_heads,
             max_stages=max(16, config.num_sparse_stages, config.num_dense_stages or 0),
+            use_text=_use_text,
         )
 
         self.stage_model.to(self.device)
         self.subtask_model.to(self.device)
 
-        # Optional end-to-end CLIP fine-tuning. When freeze_clip=False, SARMRewardModel
-        # owns a CLIPModel submodule whose parameters appear in get_optim_params().
-        # The processor will receive this same instance via set_external_clip() and
-        # bypass its cache + @no_grad encoding so gradient flows back into CLIP.
+        # Optional end-to-end vision backbone fine-tuning. When freeze_clip=False,
+        # SARMRewardModel owns a backbone submodule whose parameters appear in
+        # get_optim_params(). The processor receives this same instance via
+        # set_external_clip() and bypasses its cache + @no_grad encoding so
+        # gradient flows back into the backbone.
+        #
+        # CLIP path: keeps `self.clip_model` name + CLIPModel.get_image_features().
+        # DINOv2 path: same `self.clip_model` attribute (kept for backward compat
+        # with processor.set_external_clip), but holds a Dinov2Model. Processor
+        # dispatches encoding by `config.vision_backbone`.
         self.clip_model = None
         if not getattr(config, "freeze_clip", True):
-            from transformers import CLIPModel
-            clip_name = getattr(config, "clip_model_name", "openai/clip-vit-base-patch32")
-            self.clip_model = CLIPModel.from_pretrained(clip_name).to(self.device)
+            if _backbone == "dinov2":
+                from transformers import Dinov2Model
+                dino_name = getattr(config, "dinov2_model_name", "facebook/dinov2-base")
+                self.clip_model = Dinov2Model.from_pretrained(dino_name).to(self.device)
+            else:
+                from transformers import CLIPModel
+                clip_name = getattr(config, "clip_model_name", "openai/clip-vit-base-patch32")
+                self.clip_model = CLIPModel.from_pretrained(clip_name).to(self.device)
             self.clip_model.train()
             for p in self.clip_model.parameters():
                 p.requires_grad_(True)
@@ -605,6 +642,20 @@ class SARMRewardModel(PreTrainedPolicy):
         Returns:
             Rewards and optionally stage probs/confidence.
         """
+        # When use_text=False (e.g. DINOv2 backbone with no text encoder),
+        # text_embeddings may arrive as None — substitute zeros sized to
+        # video_embeddings' batch dim so downstream shape-handling stays the
+        # same. The Stage/Subtask transformers ignore lang_emb when their
+        # internal `use_text=False`.
+        _use_text = bool(getattr(self.config, "use_text", True)) and \
+            getattr(self.config, "vision_backbone", "clip") != "dinov2"
+        if text_embeddings is None and not _use_text:
+            if isinstance(video_embeddings, np.ndarray):
+                _ref_b = video_embeddings.shape[0]
+            else:
+                _ref_b = video_embeddings.shape[0] if video_embeddings.dim() > 1 else 1
+            text_embeddings = torch.zeros(_ref_b, int(self.config.text_dim), dtype=torch.float32)
+
         if isinstance(text_embeddings, np.ndarray):
             text_embeddings = torch.tensor(text_embeddings, dtype=torch.float32)
         if isinstance(video_embeddings, np.ndarray):

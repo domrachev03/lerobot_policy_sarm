@@ -8,7 +8,7 @@ Policy type key: `sarm_ext`. Auto-discovered via `lerobot_policy_` prefix.
 ## Install
 
 ```bash
-uv pip install -e /home/dom-iva/github.com/orel/lerobot/lerobot_policy_sarm
+uv pip install -e .          # into the same env as lerobot
 ```
 
 ## Train

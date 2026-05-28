@@ -77,6 +77,7 @@ class SARMConfig(PreTrainedConfig):
     decay_lr: float = 5e-6  # Override end LR.
     num_warmup_steps: int = 500
     num_decay_steps: int = 50000  # Total scheduler horizon (for cosine fit).
+    grad_clip_norm: float = 10.0  # Optimizer grad clip norm. Lower for unfrozen DINOv2.
     gt_stage_ratio: float = 0.75  # Teacher-forcing rate. Lower = harder for stage_model to skip.
     # Optional per-stage class weights for the stage CE loss.
     # Length must equal the number of stages of each scheme used (sparse / dense
@@ -93,6 +94,18 @@ class SARMConfig(PreTrainedConfig):
     epstart_anchor: bool = False  # M4: paper anchors token[0] to literal ep_start, then 8 forward at gap
     freeze_clip: bool = True  # If False, fine-tune CLIP end-to-end (skips cache, enables grad in encode)
     clip_lr: float = 5e-7  # Separate LR for CLIP backbone when freeze_clip=False
+    # Vision backbone selector. "clip" (default, paper) uses CLIP-ViT-B/32 via
+    # CLIPModel.get_image_features. "dinov2" uses facebook/dinov2-base via
+    # Dinov2Model + CLS-token pooling. DINOv2 has no text encoder — when this
+    # is set, ``use_text`` is force-False and text_features are not generated
+    # by the processor nor consumed by the model.
+    vision_backbone: str = "clip"  # "clip" | "dinov2"
+    dinov2_model_name: str = "facebook/dinov2-base"
+    vis_emb_dim_override: int | None = None  # Override visual embed dim (auto for known backbones)
+    # When False, drop the language-conditioning stream entirely (no text
+    # projection, no text_features in observation, fusion MLP shrinks by one
+    # d_model slot). Required for DINOv2 (no text encoder).
+    use_text: bool = True
     stage_balanced_sampling: bool = False  # If True, train uses WeightedRandomSampler so each stage equally represented
     # Anti-shortcut augmentations
     state_noise_std: float = 0.0  # Gaussian noise stddev added to proprio state during training
@@ -212,6 +225,7 @@ class SARMConfig(PreTrainedConfig):
             weight_decay=1e-3,
             betas=(0.9, 0.999),
             eps=1e-8,
+            grad_clip_norm=float(self.grad_clip_norm),
         )
 
     def get_scheduler_preset(self) -> CosineDecayWithWarmupSchedulerConfig:

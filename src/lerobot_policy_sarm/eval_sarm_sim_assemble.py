@@ -895,6 +895,16 @@ def main() -> None:
         for s in getattr(ext_preprocess, "steps", []):
             if hasattr(s, "eval"):
                 s.eval()
+        # When SARM was trained with CLIP fine-tuning (freeze_clip=False), the
+        # finetuned CLIP weights live on ext_model.clip_model. Wire that into
+        # the processor so val frames are encoded with the same fine-tuned CLIP
+        # (and the cached frozen-CLIP features are bypassed).
+        if not getattr(ext_model.config, "freeze_clip", True) and getattr(ext_model, "clip_model", None) is not None:
+            for s in getattr(ext_preprocess, "steps", []):
+                if hasattr(s, "set_external_clip"):
+                    s.set_external_clip(ext_model.clip_model)
+                    print(f"[eval] using fine-tuned CLIP from {args.pretrained}")
+                    break
         ext_image_keys = list(ext_model.config.image_keys or [ext_model.config.image_key])
         ext_state_key = ext_model.config.state_key
         step = None  # not needed in sync multi-cam path
